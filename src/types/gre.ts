@@ -178,6 +178,8 @@ export interface DailyDomainDayRecord {
 export interface DailyDomainState {
   selectedTopicIds: string[];
   days: Record<string, DailyDomainDayRecord>;
+  seenHistoryIds?: string[]; // ordered oldest-last-seen -> newest-last-seen across all days
+  seenCounts?: Record<string, number>; // total times practiced across all days
 }
 
 export interface DailyWorkStore {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { GREQuestion } from '../types/gre';
 import {
   buildHeatmapCalendar,
+  computeDailyPoolFreshness,
   computeDailyStreakStats,
   createDefaultDailyWorkStore,
   DAILY_BATCH_SIZE,
@@ -10,10 +11,13 @@ import {
   getHeatmapLevel,
   normalizeDailyWorkStore,
   recordDailyWorkRound,
+  resetDailySeenHistory,
+  sampleFreshDailyQuestions,
   sampleRandomDailyQuestions,
   shiftDateKey,
   summarizeDailyScopeLabel,
 } from './dailyWork';
+import { getQuestionDedupKey } from './topicClassifier';
 
 function makeMockQuestion(idx: number, section = 'quant-1'): GREQuestion {
   return {
@@ -252,4 +256,194 @@ test('normalizeDailyWorkStore cleanly recovers from null or partial storage obje
   const recovered = normalizeDailyWorkStore(null);
   assert.deepEqual(recovered.quant.selectedTopicIds, ['quant-number-properties']);
   assert.deepEqual(recovered.verbal.selectedTopicIds, ['verbal-tc-single']);
+  assert.deepEqual(recovered.quant.seenHistoryIds, []);
+});
+
+test('sampleFreshDailyQuestions never repeats across multiple days until 100% of unique pool is exhausted, then avoids immediate previous round', () => {
+  const pool = Array.from({ length: 60 }, (_, i) => makeMockQuestion(i + 1));
+  let store = createDefaultDailyWorkStore();
+  const allPickedIds = new Set<string>();
+
+  // Day 1, Day 2, Day 3: 3 x 20 = 60 completely brand-new unique questions with ZERO overlap
+  const dates = ['2026-05-01', '2026-05-02', '2026-05-03'];
+  let lastRoundIds = new Set<string>();
+
+  dates.forEach((dateKey, idx) => {
+    const freshnessBefore = computeDailyPoolFreshness(pool, store.quant);
+    assert.equal(freshnessBefore.unseenUnique, 60 - idx * 20);
+
+    const round = sampleFreshDailyQuestions(
+      pool,
+      store.quant,
+      DAILY_BATCH_SIZE,
+      [],
+      deterministicRng(100 + idx)
+    );
+    assert.equal(round.length, 20);
+
+    for (const q of round) {
+      assert.equal(
+        allPickedIds.has(q._id),
+        false,
+        `Day ${idx + 1} repeated previously seen question ${q._id}`
+      );
+      allPickedIds.add(q._id);
+    }
+
+    lastRoundIds = new Set(round.map((q) => q._id));
+    store = recordDailyWorkRound(store, {
+      domain: 'quant',
+      dateKey,
+      attemptId: `att-day-${idx + 1}`,
+      roundNumber: 1,
+      correctCount: 19,
+      totalQuestions: 20,
+      accuracyPercent: 95,
+      completedAt: `${dateKey}T10:00:00.000Z`,
+      topicLabels: ['Number Properties'],
+      mode: 'untimed',
+      questionIds: round.map((q) => q._id),
+    });
+  });
+
+  assert.equal(allPickedIds.size, 60);
+  assert.equal(computeDailyPoolFreshness(pool, store.quant).unseenUnique, 0);
+
+  // Day 4 (new cycle after 100% exhaustion): MUST NOT immediately repeat Day 3's 20 questions!
+  const day4Round = sampleFreshDailyQuestions(
+    pool,
+    store.quant,
+    DAILY_BATCH_SIZE,
+    [],
+    deterministicRng(200)
+  );
+  assert.equal(day4Round.length, 20);
+  for (const q of day4Round) {
+    assert.equal(
+      lastRoundIds.has(q._id),
+      false,
+      `New cycle should avoid immediately repeating Day 3 question ${q._id}`
+    );
+  }
+});
+
+test('sampleFreshDailyQuestions excludes cross-month duplicate stems and respects softExcludeIds on relaunch', () => {
+  // 25 unique questions + 10 cross-month clones with different _ids but identical stems
+  const uniques = Array.from({ length: 40 }, (_, i) => makeMockQuestion(i + 1));
+  const clones = uniques.slice(0, 20).map((q, idx) => ({
+    ...q,
+    _id: `clone-month2-${idx + 1}`,
+  }));
+  const pool = [...uniques, ...clones];
+
+  let store = createDefaultDailyWorkStore();
+  // Practice the first 20 original IDs
+  store = recordDailyWorkRound(store, {
+    domain: 'quant',
+    dateKey: '2026-05-10',
+    attemptId: 'att-clone-1',
+    roundNumber: 1,
+    correctCount: 18,
+    totalQuestions: 20,
+    accuracyPercent: 90,
+    completedAt: '2026-05-10T10:00:00.000Z',
+    topicLabels: ['Number Properties'],
+    mode: 'untimed',
+    questionIds: uniques.slice(0, 20).map((q) => q._id),
+  });
+
+  const freshness = computeDailyPoolFreshness(pool, store.quant);
+  assert.equal(freshness.totalUnique, 40, 'Cross-month clones must not inflate unique count');
+  assert.equal(freshness.unseenUnique, 20, 'Practicing originals must mark clones seen too');
+
+  // Next round MUST draw the remaining 20 truly unseen questions — ZERO clones of Q1..Q20!
+  const round2 = sampleFreshDailyQuestions(pool, store.quant, 20, [], deterministicRng(301));
+  assert.equal(round2.length, 20);
+  const practicedStems = new Set(uniques.slice(0, 20).map((q) => getQuestionDedupKey(q)));
+  for (const q of round2) {
+    assert.equal(
+      practicedStems.has(getQuestionDedupKey(q)),
+      false,
+      `Clone ${q._id} with already-seen stem must not be drawn as fresh`
+    );
+  }
+
+  // Exiting without submitting + relaunching (softExcludeIds) should draw fresh different questions
+  const freshStore = createDefaultDailyWorkStore();
+  const launch1 = sampleFreshDailyQuestions(uniques, freshStore.quant, 20, [], deterministicRng(401));
+  const launch1Ids = launch1.map((q) => q._id);
+  const launch2 = sampleFreshDailyQuestions(
+    uniques,
+    freshStore.quant,
+    20,
+    launch1Ids,
+    deterministicRng(402)
+  );
+  const launch1Set = new Set(launch1Ids);
+  for (const q of launch2) {
+    assert.equal(launch1Set.has(q._id), false, 'Relaunching after exit should serve different fresh questions');
+  }
+});
+
+test('getQuestionDedupKey keeps distinct RC questions sharing a long passage separate while deduplicating true clones', () => {
+  const longPassage =
+    '<p>' +
+    'Historians of nineteenth-century agriculture have long debated whether mechanized reaping diffused rapidly because of labor scarcity or credit expansion across frontier counties. '.repeat(
+      4
+    ) +
+    '</p>';
+  const rcQ1: GREQuestion = {
+    ...makeMockQuestion(1, 'verbal-1'),
+    content: longPassage,
+    optiontopcontent: '<p>The primary purpose of the passage is to</p>',
+  };
+  const rcQ2: GREQuestion = {
+    ...makeMockQuestion(2, 'verbal-1'),
+    content: longPassage,
+    optiontopcontent: '<p>The author mentions credit expansion primarily in order to</p>',
+  };
+  const rcQ1Clone: GREQuestion = {
+    ...rcQ1,
+    _id: 'rc-q1-clone-other-month',
+  };
+
+  assert.notEqual(
+    getQuestionDedupKey(rcQ1),
+    getQuestionDedupKey(rcQ2),
+    'Two different questions on the same long RC passage must have distinct dedup keys'
+  );
+  assert.equal(
+    getQuestionDedupKey(rcQ1),
+    getQuestionDedupKey(rcQ1Clone),
+    'Identical RC question in another month must share the same dedup key'
+  );
+});
+
+test('resetDailySeenHistory resets seen pool while preserving heatmap & streak and persists across normalization', () => {
+  let store = createDefaultDailyWorkStore();
+  store = recordDailyWorkRound(store, {
+    domain: 'quant',
+    dateKey: '2026-05-12',
+    attemptId: 'att-r1',
+    roundNumber: 1,
+    correctCount: 19,
+    totalQuestions: 20,
+    accuracyPercent: 95,
+    completedAt: '2026-05-12T10:00:00.000Z',
+    topicLabels: ['Number Properties'],
+    mode: 'untimed',
+    questionIds: ['q-quant-1-1', 'q-quant-1-2'],
+  });
+  assert.equal(store.quant.seenHistoryIds?.length, 2);
+
+  const resetStore = resetDailySeenHistory(store, 'quant');
+  assert.deepEqual(resetStore.quant.seenHistoryIds, []);
+  assert.deepEqual(resetStore.quant.seenCounts, {});
+  assert.equal(resetStore.quant.days['2026-05-12'].completed, true, 'Heatmap day must stay intact');
+
+  // Must survive reload/normalization without re-backfilling from `days`
+  const reloaded = normalizeDailyWorkStore(JSON.parse(JSON.stringify(resetStore)));
+  assert.deepEqual(reloaded.quant.seenHistoryIds, []);
+  assert.deepEqual(reloaded.quant.seenCounts, {});
+  assert.equal(reloaded.quant.days['2026-05-12'].completed, true);
 });

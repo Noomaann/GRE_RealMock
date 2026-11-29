@@ -38787,8 +38787,11 @@ function classifyQuestionTopic(q) {
 * repeated questions that appear across multiple monthly mocks.
 */
 function getQuestionDedupKey(q) {
-	const core = stripKeepLatex(`${q.content || ""} ${q.optiontopcontent || ""} ${(q.blanks || []).map((b) => `${b.quantityA || ""} ${b.quantityB || ""}`).join(" ")}`).toLowerCase().slice(0, 220);
-	return `${q.section.slice(0, 5)}::${q.type}::${core}`;
+	const contentPart = stripKeepLatex(q.content || "").toLowerCase().slice(0, 160);
+	const promptPart = stripKeepLatex(q.optiontopcontent || "").toLowerCase().slice(0, 160);
+	const blanksPart = stripKeepLatex((q.blanks || []).map((b) => `${b.quantityA || ""} ${b.quantityB || ""} ${(b.options || []).slice(0, 2).map((o) => o.content || "").join(" ")}`).join(" ")).toLowerCase().slice(0, 140);
+	const optionsPart = stripKeepLatex((q.options || []).slice(0, 2).map((o) => o.content || "").join(" ")).toLowerCase().slice(0, 100);
+	return `${q.section.slice(0, 5)}::${q.type}::${contentPart}||${promptPart}||${blanksPart}||${optionsPart}`;
 }
 /**
 * Sorts Reading Comprehension Single-Choice (RC MCQ) items newest-first by testDate
@@ -38928,17 +38931,22 @@ function createDefaultDailyWorkStore() {
 	return {
 		quant: {
 			selectedTopicIds: ["quant-number-properties"],
-			days: {}
+			days: {},
+			seenHistoryIds: [],
+			seenCounts: {}
 		},
 		verbal: {
 			selectedTopicIds: ["verbal-tc-single"],
-			days: {}
+			days: {},
+			seenHistoryIds: [],
+			seenCounts: {}
 		}
 	};
 }
 /**
 * Normalizes a persisted store from localStorage or JSON backup so corrupt/partial
-* data can never break the Daily Work view.
+* data can never break the Daily Work view. Also automatically backfills cross-day
+* seenHistoryIds and seenCounts from legacy `days` records when upgrading.
 */
 function normalizeDailyWorkStore(raw) {
 	const fallback = createDefaultDailyWorkStore();
@@ -38960,9 +38968,35 @@ function normalizeDailyWorkStore(raw) {
 				seenQuestionIds: Array.isArray(rec.seenQuestionIds) ? rec.seenQuestionIds : []
 			};
 		}
+		let seenHistoryIds = [];
+		const seenCounts = {};
+		if (Array.isArray(state?.seenHistoryIds)) {
+			const uniqueOrder = /* @__PURE__ */ new Set();
+			for (const id of state.seenHistoryIds) if (typeof id === "string" && id) {
+				if (uniqueOrder.has(id)) uniqueOrder.delete(id);
+				uniqueOrder.add(id);
+			}
+			seenHistoryIds = Array.from(uniqueOrder);
+		}
+		if (state?.seenCounts && typeof state.seenCounts === "object") {
+			for (const [id, count] of Object.entries(state.seenCounts)) if (typeof id === "string" && typeof count === "number" && count > 0) seenCounts[id] = Math.floor(count);
+		}
+		if (!Array.isArray(state?.seenHistoryIds) && Object.keys(seenCounts).length === 0) {
+			const sortedDateKeys = Object.keys(days).sort();
+			const orderSet = /* @__PURE__ */ new Set();
+			for (const dk of sortedDateKeys) for (const qId of days[dk].seenQuestionIds) {
+				if (typeof qId !== "string" || !qId) continue;
+				if (orderSet.has(qId)) orderSet.delete(qId);
+				orderSet.add(qId);
+				seenCounts[qId] = (seenCounts[qId] || 0) + 1;
+			}
+			seenHistoryIds = Array.from(orderSet);
+		} else for (const id of seenHistoryIds) if (!seenCounts[id]) seenCounts[id] = 1;
 		return {
 			selectedTopicIds,
-			days
+			days,
+			seenHistoryIds,
+			seenCounts
 		};
 	};
 	return {
@@ -39012,37 +39046,113 @@ function shuffleArray(items, rng) {
 	return arr;
 }
 /**
-* Samples `count` (default 20) random unique questions from the selected topic pool.
-* - Prioritizes questions NOT yet seen in earlier rounds today (`excludeIds`),
-*   only recycling seen questions if fewer than `count` unseen questions remain.
-* - Prevents duplicate question IDs or identical dedup stems within the same batch.
+* Deduplicates a pool by canonical question signature (`getQuestionDedupKey`) while
+* aggregating cross-month clone seen counts and most-recent seen order from `domainState`.
 */
-function sampleRandomDailyQuestions(pool, count = 20, excludeIds = [], rng = Math.random) {
+function buildCanonicalPoolMeta(pool, seenHistoryIds, seenCounts, softExcludeIds = []) {
+	const lastSeenRankById = /* @__PURE__ */ new Map();
+	seenHistoryIds.forEach((id, idx) => {
+		lastSeenRankById.set(id, idx);
+	});
+	const softExcludeIdSet = new Set(softExcludeIds);
+	const dedupMeta = /* @__PURE__ */ new Map();
+	for (const q of pool) {
+		const dedupKey = getQuestionDedupKey(q);
+		const idCount = seenCounts[q._id] || (lastSeenRankById.has(q._id) ? 1 : 0);
+		const idRank = lastSeenRankById.has(q._id) ? lastSeenRankById.get(q._id) : -1;
+		const isSoft = softExcludeIdSet.has(q._id);
+		const existing = dedupMeta.get(dedupKey);
+		if (!existing) dedupMeta.set(dedupKey, {
+			representative: q,
+			seenCount: idCount,
+			lastSeenRank: idRank,
+			softExcluded: isSoft
+		});
+		else {
+			existing.seenCount += idCount;
+			if (idRank > existing.lastSeenRank) existing.lastSeenRank = idRank;
+			if (isSoft) existing.softExcluded = true;
+		}
+	}
+	return Array.from(dedupMeta.values());
+}
+/**
+* Computes how many truly unique questions exist in the selected pool vs how many
+* remain completely brand-new (never practiced in any previous Daily Work round or day).
+*/
+function computeDailyPoolFreshness(pool, domainState) {
+	const seenHistoryIds = domainState.seenHistoryIds || [];
+	const seenCounts = domainState.seenCounts || {};
+	let effectiveHistory = seenHistoryIds;
+	let effectiveCounts = seenCounts;
+	if (!Array.isArray(domainState.seenHistoryIds) && Object.keys(effectiveCounts).length === 0 && domainState.days) {
+		const order = [];
+		const counts = {};
+		for (const dk of Object.keys(domainState.days).sort()) for (const id of domainState.days[dk].seenQuestionIds || []) {
+			order.push(id);
+			counts[id] = (counts[id] || 0) + 1;
+		}
+		effectiveHistory = order;
+		effectiveCounts = counts;
+	}
+	const canonical = buildCanonicalPoolMeta(pool, effectiveHistory, effectiveCounts);
+	let unseenUnique = 0;
+	for (const item of canonical) if (item.seenCount === 0) unseenUnique += 1;
+	return {
+		totalUnique: canonical.length,
+		unseenUnique,
+		practicedUnique: canonical.length - unseenUnique
+	};
+}
+/**
+* Core non-repeating sampler for Daily Work:
+* 1. Deduplicates cross-month identical stems so clones never sneak in as "new".
+* 2. Always picks 100% truly unseen questions first (across ALL rounds and ALL days).
+* 3. Deprioritizes `softExcludeIds` (e.g. an unsubmitted round the user just exited) so
+*    clicking Start again immediately yields a different fresh set.
+* 4. Only after 100% of unique questions in the selected pool have been practiced does it
+*    start a new cycle — picking least-practiced & oldest-seen questions first while pushing
+*    the immediately previous round's questions to the very back.
+*/
+function sampleFreshDailyQuestions(pool, domainState, count = 20, softExcludeIds = [], rng = Math.random) {
 	if (pool.length === 0 || count <= 0) return [];
-	const excludeSet = new Set(excludeIds);
-	const unseen = [];
-	const seen = [];
-	for (const q of pool) if (excludeSet.has(q._id)) seen.push(q);
-	else unseen.push(q);
-	const orderedCandidates = [...shuffleArray(unseen, rng), ...shuffleArray(seen, rng)];
-	const picked = [];
-	const pickedIds = /* @__PURE__ */ new Set();
-	const pickedDedupKeys = /* @__PURE__ */ new Set();
-	for (const q of orderedCandidates) {
-		if (picked.length >= count) break;
-		const dedup = getQuestionDedupKey(q);
-		if (pickedIds.has(q._id) || pickedDedupKeys.has(dedup)) continue;
-		pickedIds.add(q._id);
-		pickedDedupKeys.add(dedup);
-		picked.push(q);
+	let seenHistoryIds = domainState.seenHistoryIds || [];
+	let seenCounts = domainState.seenCounts || {};
+	if (!Array.isArray(domainState.seenHistoryIds) && Object.keys(seenCounts).length === 0 && domainState.days) {
+		const order = [];
+		const counts = {};
+		for (const dk of Object.keys(domainState.days).sort()) for (const id of domainState.days[dk].seenQuestionIds || []) {
+			order.push(id);
+			counts[id] = (counts[id] || 0) + 1;
+		}
+		seenHistoryIds = order;
+		seenCounts = counts;
 	}
-	if (picked.length < count) for (const q of orderedCandidates) {
-		if (picked.length >= count) break;
-		if (pickedIds.has(q._id)) continue;
-		pickedIds.add(q._id);
-		picked.push(q);
+	const canonical = buildCanonicalPoolMeta(pool, seenHistoryIds, seenCounts, softExcludeIds);
+	const freshPrimary = canonical.filter((c) => c.seenCount === 0 && !c.softExcluded);
+	const freshSoftExcluded = canonical.filter((c) => c.seenCount === 0 && c.softExcluded);
+	const ordered = [...shuffleArray(freshPrimary, rng).map((c) => c.representative), ...shuffleArray(freshSoftExcluded, rng).map((c) => c.representative)];
+	if (ordered.length < count) {
+		const practiced = canonical.filter((c) => c.seenCount > 0);
+		const byCount = /* @__PURE__ */ new Map();
+		for (const item of practiced) {
+			const arr = byCount.get(item.seenCount) || [];
+			arr.push(item);
+			byCount.set(item.seenCount, arr);
+		}
+		const sortedCounts = Array.from(byCount.keys()).sort((a, b) => a - b);
+		for (const seenCnt of sortedCounts) {
+			const group = byCount.get(seenCnt);
+			group.sort((a, b) => a.lastSeenRank - b.lastSeenRank);
+			const cooldownSize = group.length > count ? Math.min(count, group.length - count) : Math.floor(group.length / 2);
+			const olderPool = group.slice(0, group.length - cooldownSize);
+			const recentCooldown = group.slice(group.length - cooldownSize);
+			const olderNonSoft = olderPool.filter((c) => !c.softExcluded);
+			const olderSoft = olderPool.filter((c) => c.softExcluded);
+			ordered.push(...shuffleArray(olderNonSoft, rng).map((c) => c.representative), ...shuffleArray(olderSoft, rng).map((c) => c.representative), ...shuffleArray(recentCooldown, rng).map((c) => c.representative));
+		}
 	}
-	return picked;
+	return ordered.slice(0, count);
 }
 /**
 * Summarizes selected topic IDs into a concise human-readable scope label, e.g.:
@@ -39089,10 +39199,20 @@ function recordDailyWorkRound(store, params) {
 	const nextRounds = [...existingDay?.rounds || [], roundRecord];
 	const nextBest = Math.max(existingDay?.bestAccuracy ?? 0, params.accuracyPercent);
 	const nextCompleted = Boolean(existingDay?.completed) || passed;
+	const historyOrder = new Set(domainState.seenHistoryIds || []);
+	const nextSeenCounts = { ...domainState.seenCounts || {} };
+	for (const qId of params.questionIds) {
+		if (!qId) continue;
+		if (historyOrder.has(qId)) historyOrder.delete(qId);
+		historyOrder.add(qId);
+		nextSeenCounts[qId] = (nextSeenCounts[qId] || 0) + 1;
+	}
 	return {
 		...store,
 		[params.domain]: {
 			...domainState,
+			seenHistoryIds: Array.from(historyOrder),
+			seenCounts: nextSeenCounts,
 			days: {
 				...domainState.days,
 				[params.dateKey]: {
@@ -39103,6 +39223,21 @@ function recordDailyWorkRound(store, params) {
 					seenQuestionIds: mergedSeen
 				}
 			}
+		}
+	};
+}
+/**
+* Resets only the seen-question history for a domain (preserving the user's heatmap,
+* streaks, and past round records) so they can start a clean fresh cycle on demand.
+*/
+function resetDailySeenHistory(store, domain) {
+	const domainState = store[domain];
+	return {
+		...store,
+		[domain]: {
+			...domainState,
+			seenHistoryIds: [],
+			seenCounts: {}
 		}
 	};
 }
@@ -46485,7 +46620,7 @@ var HEATMAP_LEVEL_CLASSES = {
 	3: "bg-emerald-600 dark:bg-emerald-500",
 	4: "bg-emerald-800 dark:bg-emerald-400"
 };
-var DailyWorkView = ({ dailyWorkStore, activeDomain, onChangeDomain, poolByTopic, attempts, onUpdateSelectedTopics, onStartDailyRound, onInspectAttempt }) => {
+var DailyWorkView = ({ dailyWorkStore, activeDomain, onChangeDomain, poolByTopic, attempts, onUpdateSelectedTopics, onStartDailyRound, onResetSeenHistory, onInspectAttempt }) => {
 	const [practiceMode, setPracticeMode] = (0, import_react.useState)("untimed");
 	const todayKey = getLocalDateKey();
 	const domainState = dailyWorkStore[activeDomain];
@@ -46498,11 +46633,16 @@ var DailyWorkView = ({ dailyWorkStore, activeDomain, onChangeDomain, poolByTopic
 	const domainCategories = (0, import_react.useMemo)(() => getCategoriesForDailyDomain(activeDomain), [activeDomain]);
 	const domainPillars = (0, import_react.useMemo)(() => getPillarsForDailyDomain(activeDomain), [activeDomain]);
 	const selectedSet = (0, import_react.useMemo)(() => new Set(domainState.selectedTopicIds), [domainState.selectedTopicIds]);
-	const selectedPoolCount = (0, import_react.useMemo)(() => {
-		let total = 0;
-		for (const id of domainState.selectedTopicIds) total += poolByTopic[id]?.length || 0;
-		return total;
+	const selectedPool = (0, import_react.useMemo)(() => {
+		const combined = [];
+		for (const id of domainState.selectedTopicIds) {
+			const list = poolByTopic[id];
+			if (list) combined.push(...list);
+		}
+		return combined;
 	}, [domainState.selectedTopicIds, poolByTopic]);
+	const poolFreshness = (0, import_react.useMemo)(() => computeDailyPoolFreshness(selectedPool, domainState), [selectedPool, domainState]);
+	const selectedPoolCount = poolFreshness.totalUnique;
 	const scopeSummary = (0, import_react.useMemo)(() => summarizeDailyScopeLabel(activeDomain, domainState.selectedTopicIds), [activeDomain, domainState.selectedTopicIds]);
 	const streakStats = (0, import_react.useMemo)(() => computeDailyStreakStats(domainState.days, todayKey), [domainState.days, todayKey]);
 	const heatmap = (0, import_react.useMemo)(() => buildHeatmapCalendar(domainState.days, todayKey, 52), [domainState.days, todayKey]);
@@ -46875,13 +47015,9 @@ var DailyWorkView = ({ dailyWorkStore, activeDomain, onChangeDomain, poolByTopic
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 									className: `text-xs font-semibold ${isCompletedToday ? "text-emerald-800 dark:text-emerald-300" : "text-[#1E3A5F] dark:text-blue-400"}`,
 									children: isCompletedToday ? `Today's ${domainLabel} Daily Work Complete` : todayRounds.length > 0 ? `Round ${nextRoundNumber} Ready · Keep Going Until ≥ 90%` : `Today's ${domainLabel} Challenge · Round 1`
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 									className: "text-xs font-mono-tabular text-slate-500 dark:text-slate-400",
-									children: [
-										"Pool: ",
-										selectedPoolCount.toLocaleString(),
-										" Qs"
-									]
+									children: poolFreshness.totalUnique > 0 ? poolFreshness.unseenUnique > 0 ? `Fresh unseen: ${poolFreshness.unseenUnique.toLocaleString()} / ${poolFreshness.totalUnique.toLocaleString()} unique Qs` : `Full cycle done (${poolFreshness.totalUnique.toLocaleString()} Qs) · recycling oldest first` : "Pool: 0 Qs"
 								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
@@ -47060,9 +47196,14 @@ var DailyWorkView = ({ dailyWorkStore, activeDomain, onChangeDomain, poolByTopic
 								}, `${round.attemptId}-${round.roundNumber}`);
 							})
 						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "text-[11px] text-slate-500 dark:text-slate-400 pt-3 border-t border-[#E4E2DC] dark:border-[#262D38]",
-						children: todayRecord && todayRecord.seenQuestionIds.length > 0 ? `${todayRecord.seenQuestionIds.length} unique questions already practiced today — next round prioritizes fresh unseen questions.` : "Questions are sampled without duplicates inside every 20-question round."
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-3 border-t border-[#E4E2DC] dark:border-[#262D38]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: poolFreshness.totalUnique === 0 ? "Select topics below to build your non-repeating random question pool." : poolFreshness.unseenUnique > 0 ? `${poolFreshness.unseenUnique.toLocaleString()} of ${poolFreshness.totalUnique.toLocaleString()} unique questions are still brand-new — no repeats across rounds or days until every question is done.` : `All ${poolFreshness.totalUnique.toLocaleString()} unique questions in this scope have been practiced — next rounds recycle least-recent questions first.` }), poolFreshness.practicedUnique > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => onResetSeenHistory(activeDomain),
+							className: "text-[11px] font-semibold text-[#1E3A5F] dark:text-blue-400 hover:underline shrink-0",
+							children: "Reset seen pool"
+						})]
 					})]
 				})]
 			}),
@@ -47406,6 +47547,10 @@ function App() {
 	const [bookmarks, setBookmarks] = (0, import_react.useState)(() => loadBookmarks());
 	const [dailyWorkStore, setDailyWorkStore] = (0, import_react.useState)(() => loadDailyWorkStore());
 	const [activeDailyDomain, setActiveDailyDomain] = (0, import_react.useState)("quant");
+	const recentDailyLaunchedRef = (0, import_react.useRef)({
+		quant: [],
+		verbal: []
+	});
 	const [launchModalTarget, setLaunchModalTarget] = (0, import_react.useState)(null);
 	const [activeSession, setActiveSession] = (0, import_react.useState)(null);
 	const [inspectingAttempt, setInspectingAttempt] = (0, import_react.useState)(null);
@@ -47561,6 +47706,14 @@ function App() {
 			return next;
 		});
 	};
+	const handleResetDailySeenHistory = (domain) => {
+		recentDailyLaunchedRef.current[domain] = [];
+		setDailyWorkStore((prev) => {
+			const next = resetDailySeenHistory(prev, domain);
+			saveDailyWorkStore(next);
+			return next;
+		});
+	};
 	const handleStartDailyRound = (domain, mode) => {
 		const selectedIds = dailyWorkStore[domain].selectedTopicIds;
 		if (selectedIds.length === 0) return;
@@ -47571,10 +47724,10 @@ function App() {
 		}
 		if (pool.length === 0) return;
 		const dateKey = getLocalDateKey();
-		const todayRecord = dailyWorkStore[domain].days[dateKey];
-		const roundNumber = (todayRecord?.rounds.length || 0) + 1;
-		const picked = sampleRandomDailyQuestions(pool, 20, todayRecord?.seenQuestionIds || []);
+		const roundNumber = (dailyWorkStore[domain].days[dateKey]?.rounds.length || 0) + 1;
+		const picked = sampleFreshDailyQuestions(pool, dailyWorkStore[domain], 20, recentDailyLaunchedRef.current[domain]);
 		if (picked.length === 0) return;
+		recentDailyLaunchedRef.current[domain] = [...recentDailyLaunchedRef.current[domain], ...picked.map((q) => q._id)].slice(-60);
 		const scopeLabel = summarizeDailyScopeLabel(domain, selectedIds);
 		const topicLabels = selectedIds.map((id) => getTopicCategoryById(id)?.name || id).filter(Boolean);
 		const domainTitle = domain === "quant" ? "Quant Daily Work" : "Verbal Daily Work";
@@ -47862,6 +48015,7 @@ function App() {
 				attempts,
 				onUpdateSelectedTopics: handleUpdateDailySelectedTopics,
 				onStartDailyRound: handleStartDailyRound,
+				onResetSeenHistory: handleResetDailySeenHistory,
 				onInspectAttempt: (att) => setInspectingAttempt(att)
 			}) : activeTab === "errors" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorLogView, {
 				errorLog,

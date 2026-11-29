@@ -605,14 +605,34 @@ export function classifyQuestionTopic(q: GREQuestion): TopicCategoryDef {
  * repeated questions that appear across multiple monthly mocks.
  */
 export function getQuestionDedupKey(q: GREQuestion): string {
-  const core = stripKeepLatex(
-    `${q.content || ''} ${q.optiontopcontent || ''} ${(q.blanks || [])
-      .map((b) => `${b.quantityA || ''} ${b.quantityB || ''}`)
-      .join(' ')}`
+  const contentPart = stripKeepLatex(q.content || '')
+    .toLowerCase()
+    .slice(0, 160);
+  const promptPart = stripKeepLatex(q.optiontopcontent || '')
+    .toLowerCase()
+    .slice(0, 160);
+  const blanksPart = stripKeepLatex(
+    (q.blanks || [])
+      .map(
+        (b) =>
+          `${b.quantityA || ''} ${b.quantityB || ''} ${(b.options || [])
+            .slice(0, 2)
+            .map((o) => o.content || '')
+            .join(' ')}`
+      )
+      .join(' ')
   )
     .toLowerCase()
-    .slice(0, 220);
-  return `${q.section.slice(0, 5)}::${q.type}::${core}`;
+    .slice(0, 140);
+  const optionsPart = stripKeepLatex(
+    (q.options || [])
+      .slice(0, 2)
+      .map((o) => o.content || '')
+      .join(' ')
+  )
+    .toLowerCase()
+    .slice(0, 100);
+  return `${q.section.slice(0, 5)}::${q.type}::${contentPart}||${promptPart}||${blanksPart}||${optionsPart}`;
 }
 
 export const RC_SINGLE_LATEST_LIMIT = 250;

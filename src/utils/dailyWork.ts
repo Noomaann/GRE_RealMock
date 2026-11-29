@@ -1,5 +1,6 @@
 import {
   DailyDomainDayRecord,
+  DailyDomainState,
   DailyWorkDomain,
   DailyWorkRoundRecord,
   DailyWorkStore,
@@ -78,17 +79,22 @@ export function createDefaultDailyWorkStore(): DailyWorkStore {
     quant: {
       selectedTopicIds: ['quant-number-properties'],
       days: {},
+      seenHistoryIds: [],
+      seenCounts: {},
     },
     verbal: {
       selectedTopicIds: ['verbal-tc-single'],
       days: {},
+      seenHistoryIds: [],
+      seenCounts: {},
     },
   };
 }
 
 /**
  * Normalizes a persisted store from localStorage or JSON backup so corrupt/partial
- * data can never break the Daily Work view.
+ * data can never break the Daily Work view. Also automatically backfills cross-day
+ * seenHistoryIds and seenCounts from legacy `days` records when upgrading.
  */
 export function normalizeDailyWorkStore(raw: unknown): DailyWorkStore {
   const fallback = createDefaultDailyWorkStore();
@@ -99,10 +105,10 @@ export function normalizeDailyWorkStore(raw: unknown): DailyWorkStore {
   const validVerbalIds = new Set(getCategoriesForDailyDomain('verbal').map((c) => c.id));
 
   const normalizeDomain = (
-    state: DailyWorkStore['quant'] | undefined,
+    state: DailyDomainState | undefined,
     validIds: Set<string>,
     defaultIds: string[]
-  ) => {
+  ): DailyDomainState => {
     const selectedTopicIds = Array.isArray(state?.selectedTopicIds)
       ? state!.selectedTopicIds.filter((id) => typeof id === 'string' && validIds.has(id))
       : defaultIds;
@@ -126,7 +132,51 @@ export function normalizeDailyWorkStore(raw: unknown): DailyWorkStore {
         };
       }
     }
-    return { selectedTopicIds, days };
+
+    // Preserve explicit cross-day history if present; otherwise backfill chronologically from `days`
+    let seenHistoryIds: string[] = [];
+    const seenCounts: Record<string, number> = {};
+
+    if (Array.isArray(state?.seenHistoryIds)) {
+      const uniqueOrder = new Set<string>();
+      for (const id of state.seenHistoryIds) {
+        if (typeof id === 'string' && id) {
+          if (uniqueOrder.has(id)) uniqueOrder.delete(id);
+          uniqueOrder.add(id);
+        }
+      }
+      seenHistoryIds = Array.from(uniqueOrder);
+    }
+
+    if (state?.seenCounts && typeof state.seenCounts === 'object') {
+      for (const [id, count] of Object.entries(state.seenCounts)) {
+        if (typeof id === 'string' && typeof count === 'number' && count > 0) {
+          seenCounts[id] = Math.floor(count);
+        }
+      }
+    }
+
+    // Backfill from `days` ONLY for legacy stores that didn't have `seenHistoryIds` yet
+    if (!Array.isArray(state?.seenHistoryIds) && Object.keys(seenCounts).length === 0) {
+      const sortedDateKeys = Object.keys(days).sort();
+      const orderSet = new Set<string>();
+      for (const dk of sortedDateKeys) {
+        for (const qId of days[dk].seenQuestionIds) {
+          if (typeof qId !== 'string' || !qId) continue;
+          if (orderSet.has(qId)) orderSet.delete(qId);
+          orderSet.add(qId);
+          seenCounts[qId] = (seenCounts[qId] || 0) + 1;
+        }
+      }
+      seenHistoryIds = Array.from(orderSet);
+    } else {
+      // Ensure every ID in seenHistoryIds has at least count 1
+      for (const id of seenHistoryIds) {
+        if (!seenCounts[id]) seenCounts[id] = 1;
+      }
+    }
+
+    return { selectedTopicIds, days, seenHistoryIds, seenCounts };
   };
 
   return {
@@ -196,11 +246,206 @@ function shuffleArray<T>(items: T[], rng: () => number): T[] {
   return arr;
 }
 
+export interface DailyPoolFreshness {
+  totalUnique: number;
+  unseenUnique: number;
+  practicedUnique: number;
+}
+
+/**
+ * Deduplicates a pool by canonical question signature (`getQuestionDedupKey`) while
+ * aggregating cross-month clone seen counts and most-recent seen order from `domainState`.
+ */
+function buildCanonicalPoolMeta(
+  pool: GREQuestion[],
+  seenHistoryIds: string[],
+  seenCounts: Record<string, number>,
+  softExcludeIds: string[] = []
+) {
+  const lastSeenRankById = new Map<string, number>();
+  seenHistoryIds.forEach((id, idx) => {
+    lastSeenRankById.set(id, idx);
+  });
+
+  const softExcludeIdSet = new Set(softExcludeIds);
+
+  // Aggregate seenCount, lastSeenRank, and softExclude across all clones sharing a dedupKey
+  const dedupMeta = new Map<
+    string,
+    {
+      representative: GREQuestion;
+      seenCount: number;
+      lastSeenRank: number;
+      softExcluded: boolean;
+    }
+  >();
+
+  for (const q of pool) {
+    const dedupKey = getQuestionDedupKey(q);
+    const idCount = seenCounts[q._id] || (lastSeenRankById.has(q._id) ? 1 : 0);
+    const idRank = lastSeenRankById.has(q._id) ? lastSeenRankById.get(q._id)! : -1;
+    const isSoft = softExcludeIdSet.has(q._id);
+
+    const existing = dedupMeta.get(dedupKey);
+    if (!existing) {
+      dedupMeta.set(dedupKey, {
+        representative: q,
+        seenCount: idCount,
+        lastSeenRank: idRank,
+        softExcluded: isSoft,
+      });
+    } else {
+      existing.seenCount += idCount;
+      if (idRank > existing.lastSeenRank) {
+        existing.lastSeenRank = idRank;
+      }
+      if (isSoft) {
+        existing.softExcluded = true;
+      }
+    }
+  }
+
+  return Array.from(dedupMeta.values());
+}
+
+/**
+ * Computes how many truly unique questions exist in the selected pool vs how many
+ * remain completely brand-new (never practiced in any previous Daily Work round or day).
+ */
+export function computeDailyPoolFreshness(
+  pool: GREQuestion[],
+  domainState: Pick<DailyDomainState, 'seenHistoryIds' | 'seenCounts' | 'days'>
+): DailyPoolFreshness {
+  const seenHistoryIds = domainState.seenHistoryIds || [];
+  const seenCounts = domainState.seenCounts || {};
+
+  // Fallback ONLY if caller passed a legacy state where seenHistoryIds is undefined
+  let effectiveHistory = seenHistoryIds;
+  let effectiveCounts = seenCounts;
+  if (
+    !Array.isArray(domainState.seenHistoryIds) &&
+    Object.keys(effectiveCounts).length === 0 &&
+    domainState.days
+  ) {
+    const order: string[] = [];
+    const counts: Record<string, number> = {};
+    for (const dk of Object.keys(domainState.days).sort()) {
+      for (const id of domainState.days[dk].seenQuestionIds || []) {
+        order.push(id);
+        counts[id] = (counts[id] || 0) + 1;
+      }
+    }
+    effectiveHistory = order;
+    effectiveCounts = counts;
+  }
+
+  const canonical = buildCanonicalPoolMeta(pool, effectiveHistory, effectiveCounts);
+  let unseenUnique = 0;
+  for (const item of canonical) {
+    if (item.seenCount === 0) unseenUnique += 1;
+  }
+  return {
+    totalUnique: canonical.length,
+    unseenUnique,
+    practicedUnique: canonical.length - unseenUnique,
+  };
+}
+
+/**
+ * Core non-repeating sampler for Daily Work:
+ * 1. Deduplicates cross-month identical stems so clones never sneak in as "new".
+ * 2. Always picks 100% truly unseen questions first (across ALL rounds and ALL days).
+ * 3. Deprioritizes `softExcludeIds` (e.g. an unsubmitted round the user just exited) so
+ *    clicking Start again immediately yields a different fresh set.
+ * 4. Only after 100% of unique questions in the selected pool have been practiced does it
+ *    start a new cycle — picking least-practiced & oldest-seen questions first while pushing
+ *    the immediately previous round's questions to the very back.
+ */
+export function sampleFreshDailyQuestions(
+  pool: GREQuestion[],
+  domainState: Pick<DailyDomainState, 'seenHistoryIds' | 'seenCounts' | 'days'>,
+  count: number = DAILY_BATCH_SIZE,
+  softExcludeIds: string[] = [],
+  rng: () => number = Math.random
+): GREQuestion[] {
+  if (pool.length === 0 || count <= 0) return [];
+
+  let seenHistoryIds = domainState.seenHistoryIds || [];
+  let seenCounts = domainState.seenCounts || {};
+  if (
+    !Array.isArray(domainState.seenHistoryIds) &&
+    Object.keys(seenCounts).length === 0 &&
+    domainState.days
+  ) {
+    const order: string[] = [];
+    const counts: Record<string, number> = {};
+    for (const dk of Object.keys(domainState.days).sort()) {
+      for (const id of domainState.days[dk].seenQuestionIds || []) {
+        order.push(id);
+        counts[id] = (counts[id] || 0) + 1;
+      }
+    }
+    seenHistoryIds = order;
+    seenCounts = counts;
+  }
+
+  const canonical = buildCanonicalPoolMeta(pool, seenHistoryIds, seenCounts, softExcludeIds);
+
+  // Bucket 0: Never practiced & not just launched
+  const freshPrimary = canonical.filter((c) => c.seenCount === 0 && !c.softExcluded);
+  // Bucket 1: Never practiced but shown in an unsubmitted just-exited launch
+  const freshSoftExcluded = canonical.filter((c) => c.seenCount === 0 && c.softExcluded);
+
+  const ordered: GREQuestion[] = [
+    ...shuffleArray(freshPrimary, rng).map((c) => c.representative),
+    ...shuffleArray(freshSoftExcluded, rng).map((c) => c.representative),
+  ];
+
+  // Bucket 2+: Already practiced (only reached once ALL unseen unique questions are exhausted)
+  if (ordered.length < count) {
+    const practiced = canonical.filter((c) => c.seenCount > 0);
+
+    // Group by seenCount ascending so least-practiced questions always cycle before more-practiced ones
+    const byCount = new Map<number, typeof practiced>();
+    for (const item of practiced) {
+      const arr = byCount.get(item.seenCount) || [];
+      arr.push(item);
+      byCount.set(item.seenCount, arr);
+    }
+
+    const sortedCounts = Array.from(byCount.keys()).sort((a, b) => a - b);
+    for (const seenCnt of sortedCounts) {
+      const group = byCount.get(seenCnt)!;
+      // Sort oldest-last-seen -> newest-last-seen
+      group.sort((a, b) => a.lastSeenRank - b.lastSeenRank);
+
+      // Push the most-recently-seen slice (the previous round's questions) to the very back
+      // so consecutive rounds never immediately repeat when cycling a small pool.
+      const cooldownSize =
+        group.length > count ? Math.min(count, group.length - count) : Math.floor(group.length / 2);
+      const olderPool = group.slice(0, group.length - cooldownSize);
+      const recentCooldown = group.slice(group.length - cooldownSize);
+
+      // Further separate softExcluded inside olderPool so exiting+restarting still refreshes
+      const olderNonSoft = olderPool.filter((c) => !c.softExcluded);
+      const olderSoft = olderPool.filter((c) => c.softExcluded);
+
+      ordered.push(
+        ...shuffleArray(olderNonSoft, rng).map((c) => c.representative),
+        ...shuffleArray(olderSoft, rng).map((c) => c.representative),
+        ...shuffleArray(recentCooldown, rng).map((c) => c.representative)
+      );
+    }
+  }
+
+  return ordered.slice(0, count);
+}
+
 /**
  * Samples `count` (default 20) random unique questions from the selected topic pool.
- * - Prioritizes questions NOT yet seen in earlier rounds today (`excludeIds`),
- *   only recycling seen questions if fewer than `count` unseen questions remain.
- * - Prevents duplicate question IDs or identical dedup stems within the same batch.
+ * - Prioritizes questions NOT yet seen (`excludeIds`, ordered oldest -> newest),
+ *   excluding by both `_id` and canonical `dedupKey` so cross-month duplicates never sneak in.
+ * - Only recycles seen questions (oldest first) if fewer than `count` unseen unique questions remain.
  */
 export function sampleRandomDailyQuestions(
   pool: GREQuestion[],
@@ -208,46 +453,17 @@ export function sampleRandomDailyQuestions(
   excludeIds: string[] = [],
   rng: () => number = Math.random
 ): GREQuestion[] {
-  if (pool.length === 0 || count <= 0) return [];
-
-  const excludeSet = new Set(excludeIds);
-  const unseen: GREQuestion[] = [];
-  const seen: GREQuestion[] = [];
-
-  for (const q of pool) {
-    if (excludeSet.has(q._id)) {
-      seen.push(q);
-    } else {
-      unseen.push(q);
-    }
+  const seenCounts: Record<string, number> = {};
+  for (const id of excludeIds) {
+    seenCounts[id] = (seenCounts[id] || 0) + 1;
   }
-
-  const orderedCandidates = [...shuffleArray(unseen, rng), ...shuffleArray(seen, rng)];
-  const picked: GREQuestion[] = [];
-  const pickedIds = new Set<string>();
-  const pickedDedupKeys = new Set<string>();
-
-  // First pass: enforce both unique _id and unique stem dedup key
-  for (const q of orderedCandidates) {
-    if (picked.length >= count) break;
-    const dedup = getQuestionDedupKey(q);
-    if (pickedIds.has(q._id) || pickedDedupKeys.has(dedup)) continue;
-    pickedIds.add(q._id);
-    pickedDedupKeys.add(dedup);
-    picked.push(q);
-  }
-
-  // Fallback pass if pool has fewer unique dedup keys than requested count
-  if (picked.length < count) {
-    for (const q of orderedCandidates) {
-      if (picked.length >= count) break;
-      if (pickedIds.has(q._id)) continue;
-      pickedIds.add(q._id);
-      picked.push(q);
-    }
-  }
-
-  return picked;
+  return sampleFreshDailyQuestions(
+    pool,
+    { seenHistoryIds: excludeIds, seenCounts, days: {} },
+    count,
+    [],
+    rng
+  );
 }
 
 /**
@@ -336,10 +552,22 @@ export function recordDailyWorkRound(
   const nextBest = Math.max(existingDay?.bestAccuracy ?? 0, params.accuracyPercent);
   const nextCompleted = Boolean(existingDay?.completed) || passed;
 
+  // Update cross-day ordered history (move newly practiced IDs to the tail) & seen counts
+  const historyOrder = new Set<string>(domainState.seenHistoryIds || []);
+  const nextSeenCounts: Record<string, number> = { ...(domainState.seenCounts || {}) };
+  for (const qId of params.questionIds) {
+    if (!qId) continue;
+    if (historyOrder.has(qId)) historyOrder.delete(qId);
+    historyOrder.add(qId);
+    nextSeenCounts[qId] = (nextSeenCounts[qId] || 0) + 1;
+  }
+
   return {
     ...store,
     [params.domain]: {
       ...domainState,
+      seenHistoryIds: Array.from(historyOrder),
+      seenCounts: nextSeenCounts,
       days: {
         ...domainState.days,
         [params.dateKey]: {
@@ -350,6 +578,25 @@ export function recordDailyWorkRound(
           seenQuestionIds: mergedSeen,
         },
       },
+    },
+  };
+}
+
+/**
+ * Resets only the seen-question history for a domain (preserving the user's heatmap,
+ * streaks, and past round records) so they can start a clean fresh cycle on demand.
+ */
+export function resetDailySeenHistory(
+  store: DailyWorkStore,
+  domain: DailyWorkDomain
+): DailyWorkStore {
+  const domainState = store[domain];
+  return {
+    ...store,
+    [domain]: {
+      ...domainState,
+      seenHistoryIds: [],
+      seenCounts: {},
     },
   };
 }

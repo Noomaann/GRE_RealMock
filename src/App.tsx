@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DailyWorkDomain,
   DailyWorkStore,
@@ -22,7 +22,8 @@ import {
   DAILY_BATCH_SIZE,
   getLocalDateKey,
   recordDailyWorkRound,
-  sampleRandomDailyQuestions,
+  resetDailySeenHistory,
+  sampleFreshDailyQuestions,
   summarizeDailyScopeLabel,
 } from './utils/dailyWork';
 import { getTopicCategoryById } from './utils/topicClassifier';
@@ -89,6 +90,10 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<string[]>(() => loadBookmarks());
   const [dailyWorkStore, setDailyWorkStore] = useState<DailyWorkStore>(() => loadDailyWorkStore());
   const [activeDailyDomain, setActiveDailyDomain] = useState<DailyWorkDomain>('quant');
+  const recentDailyLaunchedRef = useRef<Record<DailyWorkDomain, string[]>>({
+    quant: [],
+    verbal: [],
+  });
 
   // Modal & Active Session state
   const [launchModalTarget, setLaunchModalTarget] = useState<{
@@ -289,6 +294,15 @@ export default function App() {
     });
   };
 
+  const handleResetDailySeenHistory = (domain: DailyWorkDomain) => {
+    recentDailyLaunchedRef.current[domain] = [];
+    setDailyWorkStore((prev) => {
+      const next = resetDailySeenHistory(prev, domain);
+      saveDailyWorkStore(next);
+      return next;
+    });
+  };
+
   const handleStartDailyRound = (domain: DailyWorkDomain, mode: 'timed' | 'untimed') => {
     const selectedIds = dailyWorkStore[domain].selectedTopicIds;
     if (selectedIds.length === 0) return;
@@ -303,10 +317,20 @@ export default function App() {
     const dateKey = getLocalDateKey();
     const todayRecord = dailyWorkStore[domain].days[dateKey];
     const roundNumber = (todayRecord?.rounds.length || 0) + 1;
-    const excludeIds = todayRecord?.seenQuestionIds || [];
 
-    const picked = sampleRandomDailyQuestions(pool, DAILY_BATCH_SIZE, excludeIds);
+    const picked = sampleFreshDailyQuestions(
+      pool,
+      dailyWorkStore[domain],
+      DAILY_BATCH_SIZE,
+      recentDailyLaunchedRef.current[domain]
+    );
     if (picked.length === 0) return;
+
+    // Remember recently launched IDs in memory so exiting without submitting and relaunching still yields fresh Qs
+    recentDailyLaunchedRef.current[domain] = [
+      ...recentDailyLaunchedRef.current[domain],
+      ...picked.map((q) => q._id),
+    ].slice(-60);
 
     const scopeLabel = summarizeDailyScopeLabel(domain, selectedIds);
     const topicLabels = selectedIds
@@ -665,6 +689,7 @@ export default function App() {
           attempts={attempts}
           onUpdateSelectedTopics={handleUpdateDailySelectedTopics}
           onStartDailyRound={handleStartDailyRound}
+          onResetSeenHistory={handleResetDailySeenHistory}
           onInspectAttempt={(att) => setInspectingAttempt(att)}
         />
       ) : activeTab === 'errors' ? (

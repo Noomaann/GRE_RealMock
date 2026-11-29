@@ -7,6 +7,7 @@ import {
 } from '../types/gre';
 import {
   buildHeatmapCalendar,
+  computeDailyPoolFreshness,
   computeDailyStreakStats,
   DAILY_BATCH_SIZE,
   DAILY_TARGET_ACCURACY,
@@ -38,6 +39,7 @@ interface DailyWorkViewProps {
   attempts: TestAttempt[];
   onUpdateSelectedTopics: (domain: DailyWorkDomain, topicIds: string[]) => void;
   onStartDailyRound: (domain: DailyWorkDomain, mode: 'timed' | 'untimed') => void;
+  onResetSeenHistory: (domain: DailyWorkDomain) => void;
   onInspectAttempt: (attempt: TestAttempt) => void;
 }
 
@@ -57,6 +59,7 @@ export const DailyWorkView: React.FC<DailyWorkViewProps> = ({
   attempts,
   onUpdateSelectedTopics,
   onStartDailyRound,
+  onResetSeenHistory,
   onInspectAttempt,
 }) => {
   const [practiceMode, setPracticeMode] = useState<'untimed' | 'timed'>('untimed');
@@ -85,13 +88,21 @@ export const DailyWorkView: React.FC<DailyWorkViewProps> = ({
     [domainState.selectedTopicIds]
   );
 
-  const selectedPoolCount = useMemo(() => {
-    let total = 0;
+  const selectedPool = useMemo(() => {
+    const combined: GREQuestion[] = [];
     for (const id of domainState.selectedTopicIds) {
-      total += poolByTopic[id]?.length || 0;
+      const list = poolByTopic[id];
+      if (list) combined.push(...list);
     }
-    return total;
+    return combined;
   }, [domainState.selectedTopicIds, poolByTopic]);
+
+  const poolFreshness = useMemo(
+    () => computeDailyPoolFreshness(selectedPool, domainState),
+    [selectedPool, domainState]
+  );
+
+  const selectedPoolCount = poolFreshness.totalUnique;
 
   const scopeSummary = useMemo(
     () => summarizeDailyScopeLabel(activeDomain, domainState.selectedTopicIds),
@@ -503,7 +514,11 @@ export const DailyWorkView: React.FC<DailyWorkViewProps> = ({
                   : `Today's ${domainLabel} Challenge · Round 1`}
               </span>
               <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                Pool: {selectedPoolCount.toLocaleString()} Qs
+                {poolFreshness.totalUnique > 0
+                  ? poolFreshness.unseenUnique > 0
+                    ? `Fresh unseen: ${poolFreshness.unseenUnique.toLocaleString()} / ${poolFreshness.totalUnique.toLocaleString()} unique Qs`
+                    : `Full cycle done (${poolFreshness.totalUnique.toLocaleString()} Qs) · recycling oldest first`
+                  : 'Pool: 0 Qs'}
               </span>
             </div>
 
@@ -664,10 +679,23 @@ export const DailyWorkView: React.FC<DailyWorkViewProps> = ({
             )}
           </div>
 
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 pt-3 border-t border-[#E4E2DC] dark:border-[#262D38]">
-            {todayRecord && todayRecord.seenQuestionIds.length > 0
-              ? `${todayRecord.seenQuestionIds.length} unique questions already practiced today — next round prioritizes fresh unseen questions.`
-              : 'Questions are sampled without duplicates inside every 20-question round.'}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-3 border-t border-[#E4E2DC] dark:border-[#262D38]">
+            <span>
+              {poolFreshness.totalUnique === 0
+                ? 'Select topics below to build your non-repeating random question pool.'
+                : poolFreshness.unseenUnique > 0
+                ? `${poolFreshness.unseenUnique.toLocaleString()} of ${poolFreshness.totalUnique.toLocaleString()} unique questions are still brand-new — no repeats across rounds or days until every question is done.`
+                : `All ${poolFreshness.totalUnique.toLocaleString()} unique questions in this scope have been practiced — next rounds recycle least-recent questions first.`}
+            </span>
+            {poolFreshness.practicedUnique > 0 && (
+              <button
+                type="button"
+                onClick={() => onResetSeenHistory(activeDomain)}
+                className="text-[11px] font-semibold text-[#1E3A5F] dark:text-blue-400 hover:underline shrink-0"
+              >
+                Reset seen pool
+              </button>
+            )}
           </div>
         </div>
       </section>

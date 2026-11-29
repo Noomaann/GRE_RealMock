@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  DailyWorkDomain,
   ErrorCategory,
   ErrorLogEntry,
   GREQuestion,
@@ -14,11 +15,15 @@ import {
   formatSectionLabel,
   NOTE_TAG_PRESETS,
 } from '../utils/greLogic';
+import { DAILY_TARGET_ACCURACY } from '../utils/dailyWork';
 import { QuestionRenderer } from './QuestionRenderer';
 import { RichAnswerSummary } from './RichAnswerSummary';
 import {
   ArrowLeft,
+  ArrowRight,
+  Calendar,
   Check,
+  CheckCircle2,
   X,
   RotateCcw,
   NotebookPen,
@@ -33,6 +38,8 @@ interface TestResultsViewProps {
   notes: StudyNote[];
   onBackToDashboard: () => void;
   onRetryQuestions: (questions: GREQuestion[], mode: 'timed' | 'untimed', title: string) => void;
+  onStartNextDailyRound?: (domain: DailyWorkDomain, mode: 'timed' | 'untimed') => void;
+  onOpenDailyWork?: (domain: DailyWorkDomain) => void;
   onSaveQuestionNote: (params: {
     question: GREQuestion;
     content: string;
@@ -59,6 +66,8 @@ export const TestResultsView: React.FC<TestResultsViewProps> = ({
   notes,
   onBackToDashboard,
   onRetryQuestions,
+  onStartNextDailyRound,
+  onOpenDailyWork,
   onSaveQuestionNote,
   onUpdateErrorEntry,
 }) => {
@@ -119,11 +128,17 @@ export const TestResultsView: React.FC<TestResultsViewProps> = ({
         <div>
           <button
             type="button"
-            onClick={onBackToDashboard}
+            onClick={() => {
+              if (attempt.dailyWorkMeta && onOpenDailyWork) {
+                onOpenDailyWork(attempt.dailyWorkMeta.domain);
+              } else {
+                onBackToDashboard();
+              }
+            }}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white mb-2"
           >
             <ArrowLeft className="w-4 h-4" />
-            Back to Mock Test Suite
+            {attempt.dailyWorkMeta ? 'Back to Daily Work & Heatmap' : 'Back to Mock Test Suite'}
           </button>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight text-balance">
             {attempt.testTitle} — Score Report &amp; Verified Answer Review
@@ -166,6 +181,79 @@ export const TestResultsView: React.FC<TestResultsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Daily Work 90% Mastery Verdict Banner */}
+      {attempt.dailyWorkMeta && (
+        <div
+          data-testid="daily-work-verdict-banner"
+          className={`rounded-xl border p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+            metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+              ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-500/50'
+              : 'bg-amber-50/90 dark:bg-amber-950/25 border-amber-500/45'
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              {metrics.accuracyPercent >= DAILY_TARGET_ACCURACY ? (
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0" />
+              )}
+              <h2
+                className={`text-base font-bold ${
+                  metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+                    ? 'text-emerald-900 dark:text-emerald-200'
+                    : 'text-amber-950 dark:text-amber-200'
+                }`}
+              >
+                {metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+                  ? `${attempt.dailyWorkMeta.domain === 'quant' ? 'Quant' : 'Verbal'} Daily Work Complete! (${metrics.accuracyPercent}% ≥ ${DAILY_TARGET_ACCURACY}%)`
+                  : `Round ${attempt.dailyWorkMeta.roundNumber}: ${metrics.accuracyPercent}% Accuracy — Need ≥ ${DAILY_TARGET_ACCURACY}% to Complete Today’s Daily Work`}
+              </h2>
+            </div>
+            <p className="text-xs text-slate-700 dark:text-slate-300">
+              {metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+                ? `You scored ${metrics.correctCount}/${metrics.gradableQuestions} on Round ${attempt.dailyWorkMeta.roundNumber}. Today is now marked green on your ${attempt.dailyWorkMeta.domain === 'quant' ? 'Quant' : 'Verbal'} Daily Heatmap.`
+                : `You scored ${metrics.correctCount}/${metrics.gradableQuestions}. Review your mistakes below or launch Round ${attempt.dailyWorkMeta.roundNumber + 1} with 20 fresh random questions from the same topics.`}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {onOpenDailyWork && (
+              <button
+                type="button"
+                onClick={() => onOpenDailyWork(attempt.dailyWorkMeta!.domain)}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+                    ? 'bg-emerald-700 hover:bg-emerald-600 text-white'
+                    : 'bg-white dark:bg-[#161B22] border border-[#D8D5CC] dark:border-[#2A3240] text-slate-800 dark:text-slate-200 hover:bg-[#F3F1EC] dark:hover:bg-slate-800'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                View Daily Heatmap
+              </button>
+            )}
+            {onStartNextDailyRound && (
+              <button
+                type="button"
+                onClick={() =>
+                  onStartNextDailyRound(attempt.dailyWorkMeta!.domain, attempt.mode)
+                }
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+                    ? 'bg-white dark:bg-[#161B22] border border-emerald-600/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/60 dark:hover:bg-emerald-950/40'
+                    : 'bg-[#1E3A5F] hover:bg-[#162C49] dark:bg-blue-600 dark:hover:bg-blue-500 text-white'
+                }`}
+              >
+                {metrics.accuracyPercent >= DAILY_TARGET_ACCURACY
+                  ? `Practice Bonus 20-Q Set (Round ${attempt.dailyWorkMeta.roundNumber + 1})`
+                  : `Start Next 20 Random Questions (Round ${attempt.dailyWorkMeta.roundNumber + 1})`}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Estimated ETS GRE Score Report Card + KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

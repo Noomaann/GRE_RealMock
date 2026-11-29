@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  DailyWorkDomain,
+  DailyWorkStore,
   ErrorLogEntry,
+  GREQuestion,
   GRETest,
   PracticeSessionConfig,
   StudyNote,
@@ -15,18 +18,29 @@ import {
   MONTH_CONFIGS,
 } from './utils/greLogic';
 import {
+  buildDailyPoolByTopic,
+  DAILY_BATCH_SIZE,
+  getLocalDateKey,
+  recordDailyWorkRound,
+  sampleRandomDailyQuestions,
+  summarizeDailyScopeLabel,
+} from './utils/dailyWork';
+import { getTopicCategoryById } from './utils/topicClassifier';
+import {
   deleteStudyNote,
   exportFullBackupJson,
   importFullBackupJson,
   loadAttempts,
   loadBookmarks,
   loadCustomTests,
+  loadDailyWorkStore,
   loadErrorLog,
   loadStudyNotes,
   loadThemePreference,
   removeErrorLogEntry,
   saveAttempt,
   saveCustomTestsForMonth,
+  saveDailyWorkStore,
   saveThemePreference,
   toggleBookmarkQuestion,
   upsertErrorLogEntry,
@@ -41,6 +55,7 @@ import { ErrorLogView } from './components/ErrorLogView';
 import { NotesHubView } from './components/NotesHubView';
 import { CustomDrillView } from './components/CustomDrillView';
 import { TopicBankView } from './components/TopicBankView';
+import { DailyWorkView } from './components/DailyWorkView';
 import { FileOpenAndGuideModal } from './components/FileOpenAndGuideModal';
 import {
   Play,
@@ -55,7 +70,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 
-type MainTab = 'tests' | 'errors' | 'notes' | 'drill' | 'history';
+type MainTab = 'tests' | 'daily' | 'errors' | 'notes' | 'drill' | 'history';
 
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
@@ -72,6 +87,8 @@ export default function App() {
   const [notes, setNotes] = useState<StudyNote[]>(() => loadStudyNotes());
   const [attempts, setAttempts] = useState<TestAttempt[]>(() => loadAttempts());
   const [bookmarks, setBookmarks] = useState<string[]>(() => loadBookmarks());
+  const [dailyWorkStore, setDailyWorkStore] = useState<DailyWorkStore>(() => loadDailyWorkStore());
+  const [activeDailyDomain, setActiveDailyDomain] = useState<DailyWorkDomain>('quant');
 
   // Modal & Active Session state
   const [launchModalTarget, setLaunchModalTarget] = useState<{
@@ -253,6 +270,78 @@ export default function App() {
     return { nextUnattempted, completedUniqueTests, avgAccuracy, latestScaled };
   }, [testsByMonth, attemptsByTestId, attempts]);
 
+  const dailyPoolByTopic = useMemo(
+    () => buildDailyPoolByTopic(testsByMonth),
+    [testsByMonth]
+  );
+
+  const handleUpdateDailySelectedTopics = (domain: DailyWorkDomain, topicIds: string[]) => {
+    setDailyWorkStore((prev) => {
+      const next: DailyWorkStore = {
+        ...prev,
+        [domain]: {
+          ...prev[domain],
+          selectedTopicIds: topicIds,
+        },
+      };
+      saveDailyWorkStore(next);
+      return next;
+    });
+  };
+
+  const handleStartDailyRound = (domain: DailyWorkDomain, mode: 'timed' | 'untimed') => {
+    const selectedIds = dailyWorkStore[domain].selectedTopicIds;
+    if (selectedIds.length === 0) return;
+
+    const pool: GREQuestion[] = [];
+    for (const id of selectedIds) {
+      const list = dailyPoolByTopic[id];
+      if (list) pool.push(...list);
+    }
+    if (pool.length === 0) return;
+
+    const dateKey = getLocalDateKey();
+    const todayRecord = dailyWorkStore[domain].days[dateKey];
+    const roundNumber = (todayRecord?.rounds.length || 0) + 1;
+    const excludeIds = todayRecord?.seenQuestionIds || [];
+
+    const picked = sampleRandomDailyQuestions(pool, DAILY_BATCH_SIZE, excludeIds);
+    if (picked.length === 0) return;
+
+    const scopeLabel = summarizeDailyScopeLabel(domain, selectedIds);
+    const topicLabels = selectedIds
+      .map((id) => getTopicCategoryById(id)?.name || id)
+      .filter(Boolean);
+    const domainTitle = domain === 'quant' ? 'Quant Daily Work' : 'Verbal Daily Work';
+
+    setInspectingAttempt(null);
+    setActiveDailyDomain(domain);
+    setActiveTab('daily');
+    setActiveSession({
+      title: `${domainTitle} · Round ${roundNumber}`,
+      subtitle: `${scopeLabel} · Target ≥ 90%`,
+      monthId: 'daily-work',
+      monthLabel: `${domainTitle} · ${dateKey}`,
+      testId: `daily-work::${domain}::${dateKey}::r${roundNumber}`,
+      testTitle: `${domainTitle} · Round ${roundNumber} (${scopeLabel})`,
+      mode,
+      timeLimitMinutes:
+        mode === 'timed'
+          ? Math.max(10, Math.round(picked.length * (domain === 'quant' ? 1.75 : 1.5)))
+          : 0,
+      sectionFilter: domain,
+      questions: picked,
+      instantFeedbackAllowed: mode === 'untimed',
+      dailyWorkMeta: {
+        domain,
+        dateKey,
+        roundNumber,
+        topicIds: selectedIds,
+        topicLabels,
+      },
+    });
+  };
+
   const handleToggleBookmark = (questionId: string) => {
     setBookmarks(toggleBookmarkQuestion(questionId));
   };
@@ -287,10 +376,33 @@ export default function App() {
       answers,
       timeSpentByQuestion,
       questionsSnapshot: activeSession.questions,
+      dailyWorkMeta: activeSession.dailyWorkMeta,
     };
 
     const updatedAttempts = saveAttempt(newAttempt);
     setAttempts(updatedAttempts);
+
+    // Record Daily Work progress & check >= 90% completion
+    if (activeSession.dailyWorkMeta) {
+      const meta = activeSession.dailyWorkMeta;
+      setDailyWorkStore((prev) => {
+        const nextStore = recordDailyWorkRound(prev, {
+          domain: meta.domain,
+          dateKey: meta.dateKey,
+          attemptId: newAttempt.id,
+          roundNumber: meta.roundNumber,
+          correctCount: metrics.correctCount,
+          totalQuestions: metrics.gradableQuestions || metrics.totalQuestions,
+          accuracyPercent: metrics.accuracyPercent,
+          completedAt: newAttempt.completedAt || new Date().toISOString(),
+          topicLabels: meta.topicLabels,
+          mode: activeSession.mode,
+          questionIds: activeSession.questions.map((q) => q._id),
+        });
+        saveDailyWorkStore(nextStore);
+        return nextStore;
+      });
+    }
 
     // Automatically log any answered-incorrect questions into Error Log
     let latestErrorLog = errorLog;
@@ -414,6 +526,21 @@ export default function App() {
             type="button"
             onClick={() => {
               setInspectingAttempt(null);
+              setActiveTab('daily');
+            }}
+            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+              activeTab === 'daily' && !inspectingAttempt
+                ? 'text-[#1E3A5F] dark:text-white underline underline-offset-8 decoration-2 decoration-[#1E3A5F] dark:decoration-blue-500 font-semibold'
+                : ''
+            }`}
+          >
+            Daily Work
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setInspectingAttempt(null);
               setActiveTab('errors');
             }}
             className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
@@ -481,6 +608,12 @@ export default function App() {
           errorLog={errorLog}
           notes={notes}
           onBackToDashboard={() => setInspectingAttempt(null)}
+          onStartNextDailyRound={(domain, mode) => handleStartDailyRound(domain, mode)}
+          onOpenDailyWork={(domain) => {
+            setInspectingAttempt(null);
+            setActiveDailyDomain(domain);
+            setActiveTab('daily');
+          }}
           onRetryQuestions={(qs, mode, title) => {
             setInspectingAttempt(null);
             setActiveSession({
@@ -522,6 +655,17 @@ export default function App() {
               })
             );
           }}
+        />
+      ) : activeTab === 'daily' ? (
+        <DailyWorkView
+          dailyWorkStore={dailyWorkStore}
+          activeDomain={activeDailyDomain}
+          onChangeDomain={setActiveDailyDomain}
+          poolByTopic={dailyPoolByTopic}
+          attempts={attempts}
+          onUpdateSelectedTopics={handleUpdateDailySelectedTopics}
+          onStartDailyRound={handleStartDailyRound}
+          onInspectAttempt={(att) => setInspectingAttempt(att)}
         />
       ) : activeTab === 'errors' ? (
         <ErrorLogView
@@ -608,6 +752,7 @@ export default function App() {
             setNotes(restored.notes);
             setAttempts(restored.attempts);
             setBookmarks(restored.bookmarks);
+            setDailyWorkStore(restored.dailyWork);
           }}
           onImportCustomMonthFile={(mId, importedTests) => {
             const mConfig = MONTH_CONFIGS.find((m) => m.id === mId);
@@ -657,6 +802,7 @@ export default function App() {
             setNotes(restored.notes);
             setAttempts(restored.attempts);
             setBookmarks(restored.bookmarks);
+            setDailyWorkStore(restored.dailyWork);
           }}
           onImportCustomMonthFile={(mId, importedTests) => {
             const mConfig = MONTH_CONFIGS.find((m) => m.id === mId);

@@ -44,7 +44,7 @@
 }
 
 .gre-rich-content img {
-  max-width: 100%;
+  max-width: 100% !important;
   height: auto !important;
   border-radius: 0.5rem;
   margin: 0.85rem auto;
@@ -97,14 +97,22 @@
   border-color: #2A3240;
 }
 
-/* Ensure inline p inside options doesn't add vertical bloat */
+/* Ensure inline p and display-math inside options & numeric affixes sit cleanly inline */
 .gre-option-content p {
   margin-bottom: 0;
   display: inline;
 }
 
+.gre-option-content .katex-display {
+  display: inline-block;
+  margin: 0;
+  text-align: left;
+  vertical-align: middle;
+}
+
 .gre-option-content img {
   max-height: 160px;
+  max-width: 100% !important;
   width: auto;
   display: inline-block;
   vertical-align: middle;

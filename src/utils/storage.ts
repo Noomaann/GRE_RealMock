@@ -1,4 +1,5 @@
 import {
+  DailyWorkStore,
   ErrorCategory,
   ErrorLogEntry,
   ErrorMasteryStatus,
@@ -9,6 +10,7 @@ import {
   UserAnswer,
 } from '../types/gre';
 import { classifyQuestionTopic } from './topicClassifier';
+import { normalizeDailyWorkStore } from './dailyWork';
 
 const KEYS = {
   ERROR_LOG: 'gre_studio_error_log_v1',
@@ -16,6 +18,7 @@ const KEYS = {
   ATTEMPTS: 'gre_studio_attempts_v1',
   BOOKMARKS: 'gre_studio_bookmarks_v1',
   CUSTOM_TESTS: 'gre_studio_custom_tests_v1',
+  DAILY_WORK: 'gre_studio_daily_work_v1',
   THEME: 'gre_studio_theme_v1',
 };
 
@@ -317,6 +320,14 @@ export function saveCustomTestsForMonth(monthId: string, tests: GRETest[]): Reco
   return current;
 }
 
+export function loadDailyWorkStore(): DailyWorkStore {
+  return normalizeDailyWorkStore(safeRead<unknown>(KEYS.DAILY_WORK, null));
+}
+
+export function saveDailyWorkStore(store: DailyWorkStore): void {
+  safeWrite(KEYS.DAILY_WORK, store);
+}
+
 export function exportFullBackupJson(): string {
   const payload = {
     exportedAt: new Date().toISOString(),
@@ -325,6 +336,7 @@ export function exportFullBackupJson(): string {
     notes: loadStudyNotes(),
     attempts: loadAttempts(),
     bookmarks: loadBookmarks(),
+    dailyWork: loadDailyWorkStore(),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -334,17 +346,22 @@ export function importFullBackupJson(rawJson: string): {
   notes: StudyNote[];
   attempts: TestAttempt[];
   bookmarks: string[];
+  dailyWork: DailyWorkStore;
 } {
   const parsed = JSON.parse(rawJson);
   if (Array.isArray(parsed.errorLog)) saveErrorLog(parsed.errorLog);
   if (Array.isArray(parsed.notes)) saveStudyNotes(parsed.notes);
   if (Array.isArray(parsed.attempts)) safeWrite(KEYS.ATTEMPTS, parsed.attempts);
   if (Array.isArray(parsed.bookmarks)) safeWrite(KEYS.BOOKMARKS, parsed.bookmarks);
+  if (parsed.dailyWork && typeof parsed.dailyWork === 'object') {
+    saveDailyWorkStore(normalizeDailyWorkStore(parsed.dailyWork));
+  }
   return {
     errorLog: loadErrorLog(),
     notes: loadStudyNotes(),
     attempts: loadAttempts(),
     bookmarks: loadBookmarks(),
+    dailyWork: loadDailyWorkStore(),
   };
 }
 

@@ -38005,52 +38005,70 @@ function estimateGreScaledScore(correct, total) {
 function decodeMathEntities(mathText) {
 	return mathText.replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").replace(/&nbsp;/g, " ").replace(/&#39;/g, "'").replace(/&quot;/g, "\"");
 }
+function renderKatexSafe(expr, displayMode, fallback) {
+	const cleanedExpr = decodeMathEntities(expr).trim();
+	if (!cleanedExpr) return fallback;
+	try {
+		return katex.renderToString(cleanedExpr, {
+			displayMode,
+			throwOnError: false,
+			strict: false
+		});
+	} catch {
+		return fallback;
+	}
+}
 /**
-* Cleans GRE HTML content, fixes double-slash image URLs, preserves currency
-* signs ($300, $2.50, $175,000, \$2.99), removes empty paragraph spacers,
-* and renders LaTeX ($...$ and $$...$$) into crisp KaTeX HTML.
+* Cleans GRE HTML content, fixes double-slash image URLs, removes zero-width
+* artifacts and dark-mode-breaking inline styles, repairs OCR apostrophe spacing,
+* preserves currency signs ($300, $2.50, $175,000, $\$15.00$, \$2.99), and
+* renders all LaTeX delimiters ($$...$$, \[...\], \(...\), $...$) cleanly via KaTeX.
 */
 function renderMathAndCleanHtml(rawHtml) {
 	if (!rawHtml) return "";
 	let html = rawHtml;
+	html = html.replace(/[\u200B-\u200D\uFEFF]/g, "");
 	html = html.replace(/https:\/\/api\.grequantschool\.com\/\/uploads\//g, "https://api.grequantschool.com/uploads/");
 	html = html.replace(/<p[^>]*>\s*<\/p>/gi, "");
+	html = html.replace(/\sstyle="color:\s*rgb\([^)]*\);?"/gi, "");
+	html = html.replace(/\sstyle="background-color:\s*#d1d5db;\s*color:\s*inherit;?"/gi, "");
+	html = html.replace(/([a-zA-Z]{2,})([’'])\s+(s|t|re|ve|ll|d|m)\b/g, "$1$2$3");
+	const katexTokens = [];
+	const stashKatex = (rendered) => {
+		const idx = katexTokens.length;
+		katexTokens.push(rendered);
+		return `@@KATEX_TOKEN_${idx}@@`;
+	};
+	html = html.replace(/(?<!\\)\$\$((?:\\\$|[\s\S])*?)(?<!\\)\$\$/g, (match, expr) => {
+		if (!decodeMathEntities(expr).trim()) return "";
+		return stashKatex(renderKatexSafe(expr, true, match));
+	});
+	html = html.replace(/\\\[([\s\S]*?)\\\]/g, (match, expr) => {
+		if (!decodeMathEntities(expr).trim()) return "";
+		return stashKatex(renderKatexSafe(expr, true, match));
+	});
+	html = html.replace(/\\\(([\s\S]*?)\\\)/g, (match, expr) => {
+		if (!decodeMathEntities(expr).trim()) return "";
+		return stashKatex(renderKatexSafe(expr, false, match));
+	});
+	html = html.replace(/(?<!\\)\$(\d[\d,.]*(?:[,;:]?\s+[a-zA-Z]{2,}|\.\s+))/g, "&#36;$1");
+	html = html.replace(/(?<!\\)\$((?:\\\$|[^$<>])+?)(?<!\\)\$/g, (match, expr) => {
+		if (!decodeMathEntities(expr).trim()) return match;
+		return stashKatex(renderKatexSafe(expr, false, match));
+	});
 	html = html.replace(/\\\$/g, "&#36;");
-	html = html.replace(/\$\$([\s\S]*?)\$\$/g, (_match, expr) => {
-		const cleanedExpr = decodeMathEntities(expr).trim();
-		if (!cleanedExpr) return "";
-		try {
-			return katex.renderToString(cleanedExpr, {
-				displayMode: true,
-				throwOnError: false,
-				strict: false
-			});
-		} catch {
-			return `$$${cleanedExpr}$$`;
-		}
-	});
-	html = html.replace(/\$(\d[\d,.]*(?:[,;:]?\s+[a-zA-Z]{2,}))/g, "&#36;$1");
-	html = html.replace(/\$([^$<>]+)\$/g, (match, expr) => {
-		const cleanedExpr = decodeMathEntities(expr).trim();
-		if (!cleanedExpr) return match;
-		try {
-			return katex.renderToString(cleanedExpr, {
-				displayMode: false,
-				throwOnError: false,
-				strict: false
-			});
-		} catch {
-			return match;
-		}
-	});
+	html = html.replace(/@@KATEX_TOKEN_(\d+)@@/g, (_m, idxStr) => katexTokens[Number(idxStr)] || "");
 	return html.trim();
 }
 /**
-* Strips HTML tags for plain-text previews, search indexing, and option summaries.
+* Strips HTML tags and converts common LaTeX tokens into readable plain text
+* for previews, search indexing, Select-in-Passage sentences, and copy actions.
 */
 function stripHtmlToText(rawHtml) {
 	if (!rawHtml) return "";
-	return rawHtml.replace(/<[^>]+>/g, " ").replace(/\\\$/g, "$").replace(/\$\$/g, "").replace(/\$/g, "").replace(/&nbsp;/g, " ").replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").replace(/&quot;/g, "\"").replace(/\s+/g, " ").trim();
+	let text = rawHtml.replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/<[^>]+>/g, " ").replace(/\\\$/g, "$").replace(/\\\[|\\\]|\\\(|\\\)/g, "").replace(/\$\$/g, "").replace(/\$/g, "").replace(/&nbsp;/g, " ").replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, "\"");
+	text = text.replace(/\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2").replace(/\\sqrt\{([^{}]+)\}/g, "√($1)").replace(/\\(?:text|mathrm|textbf|textit|mbox)\{([^{}]*)\}/g, "$1").replace(/\\left|\\right|\\quad|\\qquad/g, "").replace(/\\times\b/g, "×").replace(/\\cdot\b/g, "·").replace(/\\div\b/g, "÷").replace(/\\(?:le|leq)\b/g, "≤").replace(/\\(?:ge|geq)\b/g, "≥").replace(/\\(?:ne|neq)\b/g, "≠").replace(/\\pi\b/g, "π").replace(/\\dots\b|\\ldots\b/g, "…").replace(/\\bar\{([^{}]+)\}/g, "$1̄").replace(/\\angle\b/g, "∠").replace(/\\triangle\b/g, "△").replace(/\\parallel\b/g, "∥").replace(/\\perp\b/g, "⊥").replace(/([a-zA-Z]{2,})([’'])\s+(s|t|re|ve|ll|d|m)\b/g, "$1$2$3").replace(/\s+/g, " ").trim();
+	return text;
 }
 function formatSectionLabel(section) {
 	switch (section) {
@@ -38632,6 +38650,9 @@ var TOPIC_CATEGORIES = [
 	}
 ];
 var CATEGORY_MAP = Object.fromEntries(TOPIC_CATEGORIES.map((c) => [c.id, c]));
+function getTopicCategoryById(id) {
+	return CATEGORY_MAP[id];
+}
 function stripKeepLatex(rawHtml) {
 	if (!rawHtml) return "";
 	return rawHtml.replace(/<[^>]+>/g, " ").replace(/\$\$/g, " ").replace(/\$/g, " ").replace(/&nbsp;/g, " ").replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, "\"").replace(/\s+/g, " ").trim();
@@ -38864,6 +38885,340 @@ function getNextUncompletedSet(sets, completionMap) {
 	if (sets.length === 0) return null;
 	return sets.find((s) => !completionMap[s.setId]) || sets[0];
 }
+var QUANT_DAILY_PILLARS = [
+	"Arithmetic",
+	"Algebra",
+	"Geometry",
+	"Data Analysis"
+];
+var VERBAL_DAILY_PILLARS = ["Text Completion & Sentence Equivalence", "Reading Comprehension & Critical Reasoning"];
+function getCategoriesForDailyDomain(domain) {
+	return TOPIC_CATEGORIES.filter((c) => c.domain === domain).sort((a, b) => a.order - b.order);
+}
+function getPillarsForDailyDomain(domain) {
+	return domain === "quant" ? QUANT_DAILY_PILLARS : VERBAL_DAILY_PILLARS;
+}
+/**
+* Formats a Date into local calendar YYYY-MM-DD (never UTC-shifted).
+*/
+function getLocalDateKey(date = /* @__PURE__ */ new Date()) {
+	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+/**
+* Parses a YYYY-MM-DD key at local noon to avoid DST boundary off-by-one shifts.
+*/
+function parseLocalDateKey(dateKey) {
+	const [y, m, d] = dateKey.split("-").map((n) => Number.parseInt(n, 10));
+	return new Date(y, (m || 1) - 1, d || 1, 12, 0, 0, 0);
+}
+function shiftDateKey(dateKey, deltaDays) {
+	const dt = parseLocalDateKey(dateKey);
+	dt.setDate(dt.getDate() + deltaDays);
+	return getLocalDateKey(dt);
+}
+function formatReadableDate(dateKey) {
+	return parseLocalDateKey(dateKey).toLocaleDateString("en-US", {
+		weekday: "short",
+		month: "short",
+		day: "numeric",
+		year: "numeric"
+	});
+}
+function createDefaultDailyWorkStore() {
+	return {
+		quant: {
+			selectedTopicIds: ["quant-number-properties"],
+			days: {}
+		},
+		verbal: {
+			selectedTopicIds: ["verbal-tc-single"],
+			days: {}
+		}
+	};
+}
+/**
+* Normalizes a persisted store from localStorage or JSON backup so corrupt/partial
+* data can never break the Daily Work view.
+*/
+function normalizeDailyWorkStore(raw) {
+	const fallback = createDefaultDailyWorkStore();
+	if (!raw || typeof raw !== "object") return fallback;
+	const obj = raw;
+	const validQuantIds = new Set(getCategoriesForDailyDomain("quant").map((c) => c.id));
+	const validVerbalIds = new Set(getCategoriesForDailyDomain("verbal").map((c) => c.id));
+	const normalizeDomain = (state, validIds, defaultIds) => {
+		const selectedTopicIds = Array.isArray(state?.selectedTopicIds) ? state.selectedTopicIds.filter((id) => typeof id === "string" && validIds.has(id)) : defaultIds;
+		const days = {};
+		if (state?.days && typeof state.days === "object") for (const [key, rec] of Object.entries(state.days)) {
+			if (!rec || typeof rec !== "object" || !/^\d{4}-\d{2}-\d{2}$/.test(key)) continue;
+			const rounds = Array.isArray(rec.rounds) ? rec.rounds : [];
+			days[key] = {
+				dateKey: key,
+				rounds,
+				bestAccuracy: typeof rec.bestAccuracy === "number" ? rec.bestAccuracy : rounds.reduce((m, r) => Math.max(m, r.accuracyPercent || 0), 0),
+				completed: Boolean(rec.completed) || rounds.some((r) => r.accuracyPercent >= 90),
+				seenQuestionIds: Array.isArray(rec.seenQuestionIds) ? rec.seenQuestionIds : []
+			};
+		}
+		return {
+			selectedTopicIds,
+			days
+		};
+	};
+	return {
+		quant: normalizeDomain(obj.quant, validQuantIds, fallback.quant.selectedTopicIds),
+		verbal: normalizeDomain(obj.verbal, validVerbalIds, fallback.verbal.selectedTopicIds)
+	};
+}
+/**
+* Categorizes all monthly GRE questions into their exact Topic Bank chapter buckets,
+* applying the Latest-250 RC MCQ limit to `verbal-rc-single` so Daily Work matches
+* the Topic Bank pool 1-to-1.
+*/
+function buildDailyPoolByTopic(allTestsByMonth) {
+	const buckets = {};
+	for (const cat of TOPIC_CATEGORIES) if (cat.domain === "quant" || cat.domain === "verbal") buckets[cat.id] = [];
+	const rawRcSingle = [];
+	for (const m of MONTH_CONFIGS) {
+		const tests = allTestsByMonth[m.id] || [];
+		for (const t of tests) (t.questions || []).forEach((q, idx) => {
+			const enriched = {
+				...q,
+				monthId: q.monthId || m.id,
+				monthLabel: q.monthLabel || m.label,
+				testId: q.testId || t._id,
+				testTitle: q.testTitle || t.title,
+				testDate: q.testDate || t.testDate,
+				questionIndex: q.questionIndex ?? idx
+			};
+			const category = classifyQuestionTopic(enriched);
+			if (category.domain !== "quant" && category.domain !== "verbal") return;
+			if (category.id === "verbal-rc-single") rawRcSingle.push({ question: enriched });
+			else if (buckets[category.id]) buckets[category.id].push(enriched);
+		});
+	}
+	buckets["verbal-rc-single"] = selectLatestRcSingleQuestions(rawRcSingle, 250).map((item) => item.question);
+	return buckets;
+}
+/**
+* Fisher-Yates shuffle returning a new array without mutating input.
+*/
+function shuffleArray(items, rng) {
+	const arr = [...items];
+	for (let i = arr.length - 1; i > 0; i--) {
+		const j = Math.floor(rng() * (i + 1));
+		[arr[i], arr[j]] = [arr[j], arr[i]];
+	}
+	return arr;
+}
+/**
+* Samples `count` (default 20) random unique questions from the selected topic pool.
+* - Prioritizes questions NOT yet seen in earlier rounds today (`excludeIds`),
+*   only recycling seen questions if fewer than `count` unseen questions remain.
+* - Prevents duplicate question IDs or identical dedup stems within the same batch.
+*/
+function sampleRandomDailyQuestions(pool, count = 20, excludeIds = [], rng = Math.random) {
+	if (pool.length === 0 || count <= 0) return [];
+	const excludeSet = new Set(excludeIds);
+	const unseen = [];
+	const seen = [];
+	for (const q of pool) if (excludeSet.has(q._id)) seen.push(q);
+	else unseen.push(q);
+	const orderedCandidates = [...shuffleArray(unseen, rng), ...shuffleArray(seen, rng)];
+	const picked = [];
+	const pickedIds = /* @__PURE__ */ new Set();
+	const pickedDedupKeys = /* @__PURE__ */ new Set();
+	for (const q of orderedCandidates) {
+		if (picked.length >= count) break;
+		const dedup = getQuestionDedupKey(q);
+		if (pickedIds.has(q._id) || pickedDedupKeys.has(dedup)) continue;
+		pickedIds.add(q._id);
+		pickedDedupKeys.add(dedup);
+		picked.push(q);
+	}
+	if (picked.length < count) for (const q of orderedCandidates) {
+		if (picked.length >= count) break;
+		if (pickedIds.has(q._id)) continue;
+		pickedIds.add(q._id);
+		picked.push(q);
+	}
+	return picked;
+}
+/**
+* Summarizes selected topic IDs into a concise human-readable scope label, e.g.:
+* - "Number Properties"
+* - "Full Arithmetic (4 topics)"
+* - "All Quant (16 topics)"
+* - "Number Properties + 2 more"
+*/
+function summarizeDailyScopeLabel(domain, selectedTopicIds) {
+	const domainCats = getCategoriesForDailyDomain(domain);
+	const selectedSet = new Set(selectedTopicIds);
+	const selectedCats = domainCats.filter((c) => selectedSet.has(c.id));
+	if (selectedCats.length === 0) return domain === "quant" ? "No Quant Topics Selected" : "No Verbal Topics Selected";
+	if (selectedCats.length === domainCats.length) return domain === "quant" ? `All Quant (${domainCats.length} topics)` : `All Verbal (${domainCats.length} topics)`;
+	if (selectedCats.length === 1) return selectedCats[0].name;
+	const pillars = getPillarsForDailyDomain(domain);
+	for (const pillar of pillars) {
+		const pillarCats = domainCats.filter((c) => c.pillar === pillar);
+		if (pillarCats.length === selectedCats.length && pillarCats.every((c) => selectedSet.has(c.id))) return `Full ${pillar} (${pillarCats.length} topics)`;
+	}
+	return `${selectedCats[0].name} + ${selectedCats.length - 1} more`;
+}
+/**
+* Records a completed Daily Work round into the store immutably.
+* Marks the day `completed = true` once ANY round reaches >= 90% accuracy,
+* and preserves `completed = true` even if the user later does a bonus round below 90%.
+*/
+function recordDailyWorkRound(store, params) {
+	const domainState = store[params.domain];
+	const existingDay = domainState.days[params.dateKey];
+	const passed = params.accuracyPercent >= 90;
+	const roundRecord = {
+		attemptId: params.attemptId,
+		roundNumber: params.roundNumber,
+		correctCount: params.correctCount,
+		totalQuestions: params.totalQuestions,
+		accuracyPercent: params.accuracyPercent,
+		passed,
+		completedAt: params.completedAt,
+		topicLabels: params.topicLabels,
+		mode: params.mode
+	};
+	const mergedSeen = Array.from(/* @__PURE__ */ new Set([...existingDay?.seenQuestionIds || [], ...params.questionIds]));
+	const nextRounds = [...existingDay?.rounds || [], roundRecord];
+	const nextBest = Math.max(existingDay?.bestAccuracy ?? 0, params.accuracyPercent);
+	const nextCompleted = Boolean(existingDay?.completed) || passed;
+	return {
+		...store,
+		[params.domain]: {
+			...domainState,
+			days: {
+				...domainState.days,
+				[params.dateKey]: {
+					dateKey: params.dateKey,
+					rounds: nextRounds,
+					bestAccuracy: nextBest,
+					completed: nextCompleted,
+					seenQuestionIds: mergedSeen
+				}
+			}
+		}
+	};
+}
+/**
+* Computes streak & cumulative stats for a domain's day map.
+* Current streak counts consecutive PASSED (>= 90%) days ending today,
+* OR ending yesterday if today hasn't been passed yet (standard LeetCode streak rule).
+*/
+function computeDailyStreakStats(days, todayKey = getLocalDateKey()) {
+	const allEntries = Object.values(days);
+	const passedDateKeys = allEntries.filter((d) => d.completed).map((d) => d.dateKey).sort();
+	const passedSet = new Set(passedDateKeys);
+	const passedDays = passedDateKeys.length;
+	const attemptedDays = allEntries.filter((d) => d.rounds.length > 0).length;
+	const totalRounds = allEntries.reduce((sum, d) => sum + d.rounds.length, 0);
+	let currentStreak = 0;
+	let cursor = passedSet.has(todayKey) ? todayKey : shiftDateKey(todayKey, -1);
+	while (passedSet.has(cursor)) {
+		currentStreak += 1;
+		cursor = shiftDateKey(cursor, -1);
+	}
+	let longestStreak = 0;
+	let running = 0;
+	let prevKey = null;
+	for (const key of passedDateKeys) {
+		if (prevKey && shiftDateKey(prevKey, 1) === key) running += 1;
+		else running = 1;
+		if (running > longestStreak) longestStreak = running;
+		prevKey = key;
+	}
+	return {
+		currentStreak,
+		longestStreak,
+		passedDays,
+		attemptedDays,
+		totalRounds
+	};
+}
+function getHeatmapLevel(record) {
+	if (!record || record.rounds.length === 0) return 0;
+	if (!record.completed) return 1;
+	if (record.rounds.length >= 4 || record.bestAccuracy === 100) return 4;
+	if (record.rounds.length >= 2) return 3;
+	return 2;
+}
+var SHORT_MONTHS = [
+	"Jan",
+	"Feb",
+	"Mar",
+	"Apr",
+	"May",
+	"Jun",
+	"Jul",
+	"Aug",
+	"Sep",
+	"Oct",
+	"Nov",
+	"Dec"
+];
+/**
+* Builds a LeetCode-style contribution calendar ending on the Saturday of `endDateKey`'s week,
+* spanning `weekCount` full Sun–Sat columns (default 52 weeks).
+*/
+function buildHeatmapCalendar(days, endDateKey = getLocalDateKey(), weekCount = 52) {
+	const safeWeeks = Math.max(4, weekCount);
+	const gridEndKey = shiftDateKey(endDateKey, 6 - parseLocalDateKey(endDateKey).getDay());
+	const totalSlots = safeWeeks * 7;
+	const gridStartKey = shiftDateKey(gridEndKey, -(totalSlots - 1));
+	const weeks = [];
+	const monthLabels = [];
+	let lastMonthLabeled = -1;
+	for (let w = 0; w < safeWeeks; w++) {
+		const col = [];
+		for (let d = 0; d < 7; d++) {
+			const dateKey = shiftDateKey(gridStartKey, w * 7 + d);
+			const isFuture = dateKey > endDateKey;
+			const record = !isFuture ? days[dateKey] || null : null;
+			col.push({
+				dateKey,
+				dayOfWeek: d,
+				isFuture,
+				isToday: dateKey === endDateKey,
+				level: isFuture ? 0 : getHeatmapLevel(record),
+				record
+			});
+		}
+		weeks.push(col);
+		const monthIdx = parseLocalDateKey((col.find((c) => !c.isFuture) || col[0]).dateKey).getMonth();
+		const firstDayCell = col.find((c) => !c.isFuture && parseLocalDateKey(c.dateKey).getDate() === 1);
+		if (w === 0) {
+			monthLabels.push({
+				label: SHORT_MONTHS[monthIdx],
+				weekIndex: w
+			});
+			lastMonthLabeled = monthIdx;
+		} else if (firstDayCell) {
+			const mIdx = parseLocalDateKey(firstDayCell.dateKey).getMonth();
+			if (mIdx !== lastMonthLabeled) {
+				if (monthLabels.length === 1 && w <= 1) monthLabels[0] = {
+					label: SHORT_MONTHS[mIdx],
+					weekIndex: w
+				};
+				else monthLabels.push({
+					label: SHORT_MONTHS[mIdx],
+					weekIndex: w
+				});
+				lastMonthLabeled = mIdx;
+			}
+		}
+	}
+	return {
+		weeks,
+		monthLabels,
+		totalDaysShown: totalSlots
+	};
+}
 // src/utils/storage.ts
 var KEYS = {
 	ERROR_LOG: "gre_studio_error_log_v1",
@@ -38871,6 +39226,7 @@ var KEYS = {
 	ATTEMPTS: "gre_studio_attempts_v1",
 	BOOKMARKS: "gre_studio_bookmarks_v1",
 	CUSTOM_TESTS: "gre_studio_custom_tests_v1",
+	DAILY_WORK: "gre_studio_daily_work_v1",
 	THEME: "gre_studio_theme_v1"
 };
 function safeRead(key, fallback) {
@@ -39086,6 +39442,12 @@ function saveCustomTestsForMonth(monthId, tests) {
 	safeWrite(KEYS.CUSTOM_TESTS, current);
 	return current;
 }
+function loadDailyWorkStore() {
+	return normalizeDailyWorkStore(safeRead(KEYS.DAILY_WORK, null));
+}
+function saveDailyWorkStore(store) {
+	safeWrite(KEYS.DAILY_WORK, store);
+}
 function exportFullBackupJson() {
 	const payload = {
 		exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -39093,7 +39455,8 @@ function exportFullBackupJson() {
 		errorLog: loadErrorLog(),
 		notes: loadStudyNotes(),
 		attempts: loadAttempts(),
-		bookmarks: loadBookmarks()
+		bookmarks: loadBookmarks(),
+		dailyWork: loadDailyWorkStore()
 	};
 	return JSON.stringify(payload, null, 2);
 }
@@ -39103,11 +39466,13 @@ function importFullBackupJson(rawJson) {
 	if (Array.isArray(parsed.notes)) saveStudyNotes(parsed.notes);
 	if (Array.isArray(parsed.attempts)) safeWrite(KEYS.ATTEMPTS, parsed.attempts);
 	if (Array.isArray(parsed.bookmarks)) safeWrite(KEYS.BOOKMARKS, parsed.bookmarks);
+	if (parsed.dailyWork && typeof parsed.dailyWork === "object") saveDailyWorkStore(normalizeDailyWorkStore(parsed.dailyWork));
 	return {
 		errorLog: loadErrorLog(),
 		notes: loadStudyNotes(),
 		attempts: loadAttempts(),
-		bookmarks: loadBookmarks()
+		bookmarks: loadBookmarks(),
+		dailyWork: loadDailyWorkStore()
 	};
 }
 function loadThemePreference() {
@@ -39328,6 +39693,34 @@ var Calculator = createLucideIcon("calculator", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Calendar = createLucideIcon("calendar", [
+	["path", {
+		d: "M8 2v4",
+		key: "1cmpym"
+	}],
+	["path", {
+		d: "M16 2v4",
+		key: "4m81vk"
+	}],
+	["rect", {
+		width: "18",
+		height: "18",
+		x: "3",
+		y: "4",
+		rx: "2",
+		key: "1hopcy"
+	}],
+	["path", {
+		d: "M3 10h18",
+		key: "8toen8"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Check = createLucideIcon("check", [["path", {
 	d: "M20 6 9 17l-5-5",
 	key: "1gmf2c"
@@ -39532,6 +39925,16 @@ var FileJson = createLucideIcon("file-json", [
 var Flag = createLucideIcon("flag", [["path", {
 	d: "M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528",
 	key: "1jaruq"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Flame = createLucideIcon("flame", [["path", {
+	d: "M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4",
+	key: "1slcih"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -39878,6 +40281,32 @@ var Sun = createLucideIcon("sun", [
 	["path", {
 		d: "m19.07 4.93-1.41 1.41",
 		key: "1shlcs"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Target = createLucideIcon("target", [
+	["circle", {
+		cx: "12",
+		cy: "12",
+		r: "10",
+		key: "1mglay"
+	}],
+	["circle", {
+		cx: "12",
+		cy: "12",
+		r: "6",
+		key: "1vlfrh"
+	}],
+	["circle", {
+		cx: "12",
+		cy: "12",
+		r: "2",
+		key: "1c9p78"
 	}]
 ]);
 /**
@@ -42168,7 +42597,7 @@ function formatSeconds(ms) {
 	if (sec < 60) return `${sec}s`;
 	return `${Math.floor(sec / 60)}m ${sec % 60}s`;
 }
-var TestResultsView = ({ attempt, errorLog, notes, onBackToDashboard, onRetryQuestions, onSaveQuestionNote, onUpdateErrorEntry }) => {
+var TestResultsView = ({ attempt, errorLog, notes, onBackToDashboard, onRetryQuestions, onStartNextDailyRound, onOpenDailyWork, onSaveQuestionNote, onUpdateErrorEntry }) => {
 	const [filterStatus, setFilterStatus] = (0, import_react.useState)("all");
 	const [expandedQuestionId, setExpandedQuestionId] = (0, import_react.useState)(attempt.questionsSnapshot[0]?._id || null);
 	const [editingNoteQId, setEditingNoteQId] = (0, import_react.useState)(null);
@@ -42205,9 +42634,12 @@ var TestResultsView = ({ attempt, errorLog, notes, onBackToDashboard, onRetryQue
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 						type: "button",
-						onClick: onBackToDashboard,
+						onClick: () => {
+							if (attempt.dailyWorkMeta && onOpenDailyWork) onOpenDailyWork(attempt.dailyWorkMeta.domain);
+							else onBackToDashboard();
+						},
 						className: "inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white mb-2",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowLeft, { className: "w-4 h-4" }), "Back to Mock Test Suite"]
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowLeft, { className: "w-4 h-4" }), attempt.dailyWorkMeta ? "Back to Daily Work & Heatmap" : "Back to Mock Test Suite"]
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h1", {
 						className: "text-2xl font-bold text-slate-900 dark:text-white tracking-tight text-balance",
@@ -42249,6 +42681,36 @@ var TestResultsView = ({ attempt, errorLog, notes, onBackToDashboard, onRetryQue
 						onClick: () => onRetryQuestions(attempt.questionsSnapshot, attempt.mode, attempt.testTitle),
 						className: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#1E3A5F] hover:bg-[#162C49] dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-3.5 h-3.5" }), "Retake Test"]
+					})]
+				})]
+			}),
+			attempt.dailyWorkMeta && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				"data-testid": "daily-work-verdict-banner",
+				className: `rounded-xl border p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 ${metrics.accuracyPercent >= 90 ? "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-500/50" : "bg-amber-50/90 dark:bg-amber-950/25 border-amber-500/45"}`,
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-1",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-2",
+						children: [metrics.accuracyPercent >= 90 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TriangleAlert, { className: "w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+							className: `text-base font-bold ${metrics.accuracyPercent >= 90 ? "text-emerald-900 dark:text-emerald-200" : "text-amber-950 dark:text-amber-200"}`,
+							children: metrics.accuracyPercent >= 90 ? `${attempt.dailyWorkMeta.domain === "quant" ? "Quant" : "Verbal"} Daily Work Complete! (${metrics.accuracyPercent}% ≥ 90%)` : `Round ${attempt.dailyWorkMeta.roundNumber}: ${metrics.accuracyPercent}% Accuracy — Need ≥ 90% to Complete Today’s Daily Work`
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-xs text-slate-700 dark:text-slate-300",
+						children: metrics.accuracyPercent >= 90 ? `You scored ${metrics.correctCount}/${metrics.gradableQuestions} on Round ${attempt.dailyWorkMeta.roundNumber}. Today is now marked green on your ${attempt.dailyWorkMeta.domain === "quant" ? "Quant" : "Verbal"} Daily Heatmap.` : `You scored ${metrics.correctCount}/${metrics.gradableQuestions}. Review your mistakes below or launch Round ${attempt.dailyWorkMeta.roundNumber + 1} with 20 fresh random questions from the same topics.`
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex flex-wrap items-center gap-2.5 shrink-0",
+					children: [onOpenDailyWork && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => onOpenDailyWork(attempt.dailyWorkMeta.domain),
+						className: `inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${metrics.accuracyPercent >= 90 ? "bg-emerald-700 hover:bg-emerald-600 text-white" : "bg-white dark:bg-[#161B22] border border-[#D8D5CC] dark:border-[#2A3240] text-slate-800 dark:text-slate-200 hover:bg-[#F3F1EC] dark:hover:bg-slate-800"}`,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Calendar, { className: "w-3.5 h-3.5" }), "View Daily Heatmap"]
+					}), onStartNextDailyRound && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => onStartNextDailyRound(attempt.dailyWorkMeta.domain, attempt.mode),
+						className: `inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${metrics.accuracyPercent >= 90 ? "bg-white dark:bg-[#161B22] border border-emerald-600/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/60 dark:hover:bg-emerald-950/40" : "bg-[#1E3A5F] hover:bg-[#162C49] dark:bg-blue-600 dark:hover:bg-blue-500 text-white"}`,
+						children: [metrics.accuracyPercent >= 90 ? `Practice Bonus 20-Q Set (Round ${attempt.dailyWorkMeta.roundNumber + 1})` : `Start Next 20 Random Questions (Round ${attempt.dailyWorkMeta.roundNumber + 1})`, /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3.5 h-3.5" })]
 					})]
 				})]
 			}),
@@ -46015,6 +46477,729 @@ var TopicBankView = ({ allTestsByMonth, bookmarks, errorLog, notes, attempts, se
 		]
 	});
 };
+// src/components/DailyWorkView.tsx
+var HEATMAP_LEVEL_CLASSES = {
+	0: "bg-[#E9E6DE] dark:bg-[#1E2530]",
+	1: "bg-amber-300 dark:bg-amber-700/80",
+	2: "bg-emerald-400 dark:bg-emerald-700",
+	3: "bg-emerald-600 dark:bg-emerald-500",
+	4: "bg-emerald-800 dark:bg-emerald-400"
+};
+var DailyWorkView = ({ dailyWorkStore, activeDomain, onChangeDomain, poolByTopic, attempts, onUpdateSelectedTopics, onStartDailyRound, onInspectAttempt }) => {
+	const [practiceMode, setPracticeMode] = (0, import_react.useState)("untimed");
+	const todayKey = getLocalDateKey();
+	const domainState = dailyWorkStore[activeDomain];
+	const quantTodayDone = Boolean(dailyWorkStore.quant.days[todayKey]?.completed);
+	const verbalTodayDone = Boolean(dailyWorkStore.verbal.days[todayKey]?.completed);
+	const todayRecord = domainState.days[todayKey] || null;
+	const todayRounds = todayRecord?.rounds || [];
+	const nextRoundNumber = todayRounds.length + 1;
+	const isCompletedToday = Boolean(todayRecord?.completed);
+	const domainCategories = (0, import_react.useMemo)(() => getCategoriesForDailyDomain(activeDomain), [activeDomain]);
+	const domainPillars = (0, import_react.useMemo)(() => getPillarsForDailyDomain(activeDomain), [activeDomain]);
+	const selectedSet = (0, import_react.useMemo)(() => new Set(domainState.selectedTopicIds), [domainState.selectedTopicIds]);
+	const selectedPoolCount = (0, import_react.useMemo)(() => {
+		let total = 0;
+		for (const id of domainState.selectedTopicIds) total += poolByTopic[id]?.length || 0;
+		return total;
+	}, [domainState.selectedTopicIds, poolByTopic]);
+	const scopeSummary = (0, import_react.useMemo)(() => summarizeDailyScopeLabel(activeDomain, domainState.selectedTopicIds), [activeDomain, domainState.selectedTopicIds]);
+	const streakStats = (0, import_react.useMemo)(() => computeDailyStreakStats(domainState.days, todayKey), [domainState.days, todayKey]);
+	const heatmap = (0, import_react.useMemo)(() => buildHeatmapCalendar(domainState.days, todayKey, 52), [domainState.days, todayKey]);
+	const [inspectedDateKey, setInspectedDateKey] = (0, import_react.useState)(todayKey);
+	const inspectedCell = (0, import_react.useMemo)(() => {
+		for (const col of heatmap.weeks) for (const cell of col) if (cell.dateKey === inspectedDateKey) return cell;
+		return null;
+	}, [heatmap, inspectedDateKey]);
+	const attemptsById = (0, import_react.useMemo)(() => {
+		const map = {};
+		for (const att of attempts) map[att.id] = att;
+		return map;
+	}, [attempts]);
+	const toggleSingleTopic = (topicId) => {
+		onUpdateSelectedTopics(activeDomain, selectedSet.has(topicId) ? domainState.selectedTopicIds.filter((id) => id !== topicId) : [...domainState.selectedTopicIds, topicId]);
+	};
+	const selectOnlyTopic = (topicId) => {
+		onUpdateSelectedTopics(activeDomain, [topicId]);
+	};
+	const togglePillar = (pillar) => {
+		const pillarIds = domainCategories.filter((c) => c.pillar === pillar).map((c) => c.id);
+		if (pillarIds.every((id) => selectedSet.has(id))) {
+			const removeSet = new Set(pillarIds);
+			onUpdateSelectedTopics(activeDomain, domainState.selectedTopicIds.filter((id) => !removeSet.has(id)));
+		} else onUpdateSelectedTopics(activeDomain, Array.from(/* @__PURE__ */ new Set([...domainState.selectedTopicIds, ...pillarIds])));
+	};
+	const selectOnlyPillar = (pillar) => {
+		onUpdateSelectedTopics(activeDomain, domainCategories.filter((c) => c.pillar === pillar).map((c) => c.id));
+	};
+	const selectAllDomain = () => {
+		onUpdateSelectedTopics(activeDomain, domainCategories.map((c) => c.id));
+	};
+	const clearDomainSelection = () => {
+		onUpdateSelectedTopics(activeDomain, []);
+	};
+	const domainLabel = activeDomain === "quant" ? "Quant" : "Verbal";
+	const batchCount = Math.min(20, selectedPoolCount);
+	const canStart = selectedPoolCount > 0;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
+		className: "flex-1 max-w-7xl w-full mx-auto px-4 lg:px-8 py-8 space-y-6",
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
+				className: "flex flex-col md:flex-row md:items-end justify-between gap-4",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-1.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "text-xs font-semibold text-[#1E3A5F] dark:text-blue-400",
+							children: [
+								"Daily Mastery Loop · ",
+								20,
+								" Random Questions · ",
+								90,
+								"% Accuracy Goal"
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h1", {
+							className: "text-2xl lg:text-3xl font-bold text-slate-900 dark:text-white tracking-tight",
+							children: [domainLabel, " Daily Work"]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "text-sm text-slate-600 dark:text-slate-400 max-w-2xl",
+							children: [
+								"Pick any single chapter, full section, or entire ",
+								domainLabel,
+								" bank. Keep solving fresh",
+								" ",
+								20,
+								"-question random sets until you score at least",
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "font-semibold text-slate-900 dark:text-white",
+									children: [90, "%"]
+								}),
+								" ",
+								"on a set to complete today’s practice."
+							]
+						})
+					]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					role: "tablist",
+					"aria-label": "Daily Work Section Switcher",
+					className: "inline-flex items-center p-1 bg-[#EAE7DF] dark:bg-[#161B22] border border-[#D8D5CC] dark:border-[#262D38] rounded-xl self-start md:self-auto shrink-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						role: "tab",
+						"aria-selected": activeDomain === "quant",
+						onClick: () => {
+							onChangeDomain("quant");
+							setInspectedDateKey(todayKey);
+						},
+						className: `inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${activeDomain === "quant" ? "bg-[#1E3A5F] dark:bg-blue-600 text-white shadow-xs" : "text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white"}`,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Quant Daily Work" }), quantTodayDone && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, {
+							className: `w-3.5 h-3.5 ${activeDomain === "quant" ? "text-emerald-300" : "text-emerald-600 dark:text-emerald-400"}`,
+							"aria-label": "Quant completed today"
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						role: "tab",
+						"aria-selected": activeDomain === "verbal",
+						onClick: () => {
+							onChangeDomain("verbal");
+							setInspectedDateKey(todayKey);
+						},
+						className: `inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${activeDomain === "verbal" ? "bg-[#1E3A5F] dark:bg-blue-600 text-white shadow-xs" : "text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white"}`,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Verbal Daily Work" }), verbalTodayDone && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, {
+							className: `w-3.5 h-3.5 ${activeDomain === "verbal" ? "text-emerald-300" : "text-emerald-600 dark:text-emerald-400"}`,
+							"aria-label": "Verbal completed today"
+						})]
+					})]
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
+				className: "grid grid-cols-2 lg:grid-cols-4 gap-4",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between text-xs text-slate-500 dark:text-slate-400",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Current Streak" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Flame, { className: "w-4 h-4 text-amber-600 dark:text-amber-400" })]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-1.5 text-2xl font-bold font-mono-tabular text-slate-900 dark:text-white",
+								children: [
+									streakStats.currentStreak,
+									" ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-xs font-normal text-slate-500 dark:text-slate-400",
+										children: streakStats.currentStreak === 1 ? "day" : "days"
+									})
+								]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-1 text-xs text-slate-500 dark:text-slate-400",
+								children: [
+									"Consecutive ",
+									domainLabel,
+									" days ≥ ",
+									90,
+									"%"
+								]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between text-xs text-slate-500 dark:text-slate-400",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Longest Streak" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Target, { className: "w-4 h-4 text-[#1E3A5F] dark:text-blue-400" })]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-1.5 text-2xl font-bold font-mono-tabular text-slate-900 dark:text-white",
+								children: [
+									streakStats.longestStreak,
+									" ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-xs font-normal text-slate-500 dark:text-slate-400",
+										children: streakStats.longestStreak === 1 ? "day" : "days"
+									})
+								]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-1 text-xs text-slate-500 dark:text-slate-400",
+								children: [
+									"Best ",
+									domainLabel,
+									" daily run"
+								]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between text-xs text-slate-500 dark:text-slate-400",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Active Days Passed" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Calendar, { className: "w-4 h-4 text-emerald-700 dark:text-emerald-400" })]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "mt-1.5 text-2xl font-bold font-mono-tabular text-emerald-700 dark:text-emerald-400",
+								children: streakStats.passedDays
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono-tabular",
+								children: [streakStats.totalRounds, " total 20-Q sets completed"]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between text-xs text-slate-500 dark:text-slate-400",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+									"Today (",
+									formatReadableDate(todayKey).split(",")[0],
+									")"
+								] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: `w-4 h-4 ${isCompletedToday ? "text-emerald-700 dark:text-emerald-400" : "text-slate-400 dark:text-slate-500"}` })]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: `mt-1.5 text-2xl font-bold font-mono-tabular ${isCompletedToday ? "text-emerald-700 dark:text-emerald-400" : todayRounds.length > 0 ? "text-amber-700 dark:text-amber-400" : "text-slate-900 dark:text-white"}`,
+								children: isCompletedToday ? "Completed" : todayRounds.length > 0 ? `Best ${todayRecord?.bestAccuracy ?? 0}%` : "Not Started"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono-tabular",
+								children: todayRounds.length === 0 ? `Goal: ≥ 90% on 20 random Qs` : `${todayRounds.length} ${todayRounds.length === 1 ? "round" : "rounds"} today`
+							})
+						]
+					})
+				]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
+				"aria-label": `${domainLabel} Daily Activity Heatmap`,
+				className: "bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-5 lg:p-6 space-y-4",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center justify-between gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
+							className: "text-base font-bold text-slate-900 dark:text-white",
+							children: [domainLabel, " Activity Heatmap (Past 52 Weeks)"]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs text-slate-500 dark:text-slate-400 mt-0.5",
+							children: "Hover or click any square to inspect that day’s sets and highest accuracy."
+						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "None" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-3 h-3 rounded-[2px] ${HEATMAP_LEVEL_CLASSES[0]}` }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "ml-1",
+									children: "<90%"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-3 h-3 rounded-[2px] ${HEATMAP_LEVEL_CLASSES[1]}` }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "ml-1",
+									children: "Passed"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-3 h-3 rounded-[2px] ${HEATMAP_LEVEL_CLASSES[2]}` }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-3 h-3 rounded-[2px] ${HEATMAP_LEVEL_CLASSES[3]}` }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-3 h-3 rounded-[2px] ${HEATMAP_LEVEL_CLASSES[4]}` }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "100%" })
+							]
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "overflow-x-auto pb-1",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "inline-flex flex-col gap-2 min-w-max",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "flex items-center pl-8 relative h-4 text-[11px] text-slate-500 dark:text-slate-400 font-medium",
+								children: heatmap.monthLabels.map((m) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									style: { left: `${32 + m.weekIndex * 19}px` },
+									className: "absolute top-0 whitespace-nowrap",
+									children: m.label
+								}, `${m.label}-${m.weekIndex}`))
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-start gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-col gap-1 w-6 text-[10px] text-slate-400 dark:text-slate-500 font-medium pt-0.5 select-none",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "h-[15px] leading-[15px]" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "h-[15px] leading-[15px]",
+											children: "Mon"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "h-[15px] leading-[15px]" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "h-[15px] leading-[15px]",
+											children: "Wed"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "h-[15px] leading-[15px]" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "h-[15px] leading-[15px]",
+											children: "Fri"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "h-[15px] leading-[15px]" })
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "flex gap-1",
+									"data-testid": "daily-heatmap-grid",
+									children: heatmap.weeks.map((week, wIdx) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "flex flex-col gap-1",
+										children: week.map((cell) => {
+											const statusText = cell.isFuture ? "Upcoming" : !cell.record || cell.record.rounds.length === 0 ? "No practice" : cell.record.completed ? `Passed (${cell.record.bestAccuracy}% best, ${cell.record.rounds.length} sets)` : `In progress (${cell.record.bestAccuracy}% best, ${cell.record.rounds.length} sets)`;
+											const isSelectedCell = inspectedDateKey === cell.dateKey;
+											return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+												type: "button",
+												disabled: cell.isFuture,
+												onMouseEnter: () => setInspectedDateKey(cell.dateKey),
+												onFocus: () => setInspectedDateKey(cell.dateKey),
+												onClick: () => setInspectedDateKey(cell.dateKey),
+												"aria-label": `${formatReadableDate(cell.dateKey)}: ${statusText}`,
+												title: `${formatReadableDate(cell.dateKey)} — ${statusText}`,
+												className: `w-[15px] h-[15px] rounded-[3px] transition-transform focus:outline-none ${cell.isFuture ? "bg-transparent cursor-default" : `${HEATMAP_LEVEL_CLASSES[cell.level]} hover:scale-110 cursor-pointer`} ${cell.isToday ? "ring-2 ring-[#1E3A5F] dark:ring-blue-400 ring-offset-1 ring-offset-white dark:ring-offset-[#161B22]" : isSelectedCell && !cell.isFuture ? "ring-1 ring-slate-700 dark:ring-slate-200" : ""}`
+											}, cell.dateKey);
+										})
+									}, wIdx))
+								})]
+							})]
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "pt-3 border-t border-[#E4E2DC] dark:border-[#262D38] flex flex-wrap items-center justify-between gap-2 text-xs",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-300",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "font-semibold text-slate-900 dark:text-white",
+									children: inspectedCell ? formatReadableDate(inspectedCell.dateKey) : formatReadableDate(todayKey)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									"aria-hidden": "true",
+									className: "text-slate-400",
+									children: "·"
+								}),
+								inspectedCell?.record && inspectedCell.record.rounds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: `font-semibold ${inspectedCell.record.completed ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`,
+										children: inspectedCell.record.completed ? `Daily Goal Passed (≥ 90%)` : `In Progress (Below 90%)`
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										"aria-hidden": "true",
+										className: "text-slate-400",
+										children: "·"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "font-mono-tabular",
+										children: [
+											inspectedCell.record.rounds.length,
+											" ",
+											inspectedCell.record.rounds.length === 1 ? "set" : "sets",
+											" · Best",
+											" ",
+											inspectedCell.record.bestAccuracy,
+											"%"
+										]
+									})
+								] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "text-slate-500 dark:text-slate-400",
+									children: [
+										"No ",
+										domainLabel,
+										" Daily Work logged on this day"
+									]
+								})
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular",
+							children: [
+								streakStats.passedDays,
+								" passed · ",
+								streakStats.attemptedDays,
+								" active days"
+							]
+						})]
+					})
+				]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
+				className: "grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: `lg:col-span-7 rounded-xl p-6 border flex flex-col justify-between gap-5 ${isCompletedToday ? "bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-500/40" : "bg-white dark:bg-[#161B22] border-[#E4E2DC] dark:border-[#262D38]"}`,
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "space-y-3",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-wrap items-center justify-between gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: `text-xs font-semibold ${isCompletedToday ? "text-emerald-800 dark:text-emerald-300" : "text-[#1E3A5F] dark:text-blue-400"}`,
+									children: isCompletedToday ? `Today's ${domainLabel} Daily Work Complete` : todayRounds.length > 0 ? `Round ${nextRoundNumber} Ready · Keep Going Until ≥ 90%` : `Today's ${domainLabel} Challenge · Round 1`
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "text-xs font-mono-tabular text-slate-500 dark:text-slate-400",
+									children: [
+										"Pool: ",
+										selectedPoolCount.toLocaleString(),
+										" Qs"
+									]
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+								className: "text-xl font-bold text-slate-900 dark:text-white tracking-tight",
+								children: scopeSummary
+							}),
+							isCompletedToday ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "text-sm text-emerald-900 dark:text-emerald-200 leading-relaxed",
+								children: [
+									"You reached ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "font-mono-tabular font-bold",
+										children: [todayRecord?.bestAccuracy, "%"]
+									}),
+									" ",
+									"accuracy today and locked in your green square on the ",
+									domainLabel,
+									" heatmap. You can stop for today or practice an extra 20-question bonus set."
+								]
+							}) : todayRounds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "text-sm text-slate-700 dark:text-slate-300 leading-relaxed",
+								children: [
+									"Your highest score today is",
+									" ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "font-mono-tabular font-bold text-amber-700 dark:text-amber-400",
+										children: [todayRecord?.bestAccuracy ?? 0, "%"]
+									}),
+									". Launch Round ",
+									nextRoundNumber,
+									" to get ",
+									batchCount,
+									" fresh random questions from your selected topics — score at least",
+									" ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "font-mono-tabular font-semibold",
+										children: [90, "%"]
+									}),
+									" to finish today’s goal."
+								]
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "text-sm text-slate-600 dark:text-slate-400 leading-relaxed",
+								children: [
+									"Each round draws ",
+									batchCount || 20,
+									" random unseen questions from your checked topics below. If you score below ",
+									90,
+									"%, you’ll immediately get another random 20-question set until you hit ≥ ",
+									90,
+									"%."
+								]
+							})
+						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "pt-4 border-t border-[#E4E2DC] dark:border-[#262D38] flex flex-wrap items-center justify-between gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "inline-flex items-center p-1 bg-[#F3F1EC] dark:bg-[#0E1117] border border-[#D8D5CC] dark:border-[#2A3240] rounded-lg",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => setPracticeMode("untimed"),
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${practiceMode === "untimed" ? "bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs" : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Play, { className: "w-3.5 h-3.5" }), "Untimed"]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => setPracticeMode("timed"),
+								className: `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${practiceMode === "timed" ? "bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs" : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"}`,
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Clock, { className: "w-3.5 h-3.5" }), "Timed"]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							disabled: !canStart,
+							onClick: () => onStartDailyRound(activeDomain, practiceMode),
+							className: `inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${!canStart ? "bg-slate-300 dark:bg-slate-800 text-slate-500 cursor-not-allowed" : isCompletedToday ? "bg-emerald-700 hover:bg-emerald-600 text-white" : "bg-[#1E3A5F] hover:bg-[#162C49] dark:bg-blue-600 dark:hover:bg-blue-500 text-white"}`,
+							children: !canStart ? "Select at Least 1 Topic Below" : isCompletedToday ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								"Practice Bonus ",
+								batchCount,
+								" Random Qs (Round ",
+								nextRoundNumber,
+								")",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-4 h-4" })
+							] }) : todayRounds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								"Start Next ",
+								batchCount,
+								" Random Questions (Round ",
+								nextRoundNumber,
+								")",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-4 h-4" })
+							] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								"Start ",
+								batchCount,
+								" Random Questions (Round 1)",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-4 h-4" })
+							] })
+						})]
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "lg:col-span-5 bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-6 flex flex-col justify-between gap-4",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "space-y-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h3", {
+								className: "text-sm font-bold text-slate-900 dark:text-white",
+								children: [
+									"Today’s ",
+									domainLabel,
+									" Rounds (",
+									todayRounds.length,
+									")"
+								]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-[11px] font-mono-tabular text-slate-500 dark:text-slate-400",
+								children: [
+									"Target ≥ ",
+									90,
+									"%"
+								]
+							})]
+						}), todayRounds.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "py-8 text-center border border-dashed border-[#D8D5CC] dark:border-[#2A3240] rounded-lg px-4 space-y-1.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-xs font-semibold text-slate-700 dark:text-slate-300",
+								children: "No rounds completed today yet"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "text-xs text-slate-500 dark:text-slate-400",
+								children: [
+									"Start Round 1 to draw ",
+									20,
+									" random questions from your selected topics."
+								]
+							})]
+						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "divide-y divide-[#E4E2DC] dark:divide-[#262D38] max-h-56 overflow-y-auto pr-1",
+							children: todayRounds.map((round) => {
+								const linkedAttempt = attemptsById[round.attemptId];
+								return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "py-2.5 flex items-center justify-between gap-3 text-xs",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "min-w-0",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center gap-2 font-semibold text-slate-900 dark:text-white",
+											children: [
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Round ", round.roundNumber] }),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													"aria-hidden": "true",
+													className: "text-slate-400",
+													children: "·"
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: `font-mono-tabular ${round.passed ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`,
+													children: [
+														round.accuracyPercent,
+														"% (",
+														round.correctCount,
+														"/",
+														round.totalQuestions,
+														")"
+													]
+												})
+											]
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5",
+											children: [
+												round.passed ? "Passed ≥ 90%" : "Below 90% — continue next set",
+												" ·",
+												" ",
+												round.mode === "timed" ? "Timed" : "Untimed"
+											]
+										})]
+									}), linkedAttempt && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => onInspectAttempt(linkedAttempt),
+										className: "inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#F3F1EC] dark:bg-[#0E1117] hover:bg-[#E7E4DC] dark:hover:bg-slate-800 text-[#1E3A5F] dark:text-blue-400 shrink-0 transition-colors",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-3 h-3" }), "Review"]
+									})]
+								}, `${round.attemptId}-${round.roundNumber}`);
+							})
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "text-[11px] text-slate-500 dark:text-slate-400 pt-3 border-t border-[#E4E2DC] dark:border-[#262D38]",
+						children: todayRecord && todayRecord.seenQuestionIds.length > 0 ? `${todayRecord.seenQuestionIds.length} unique questions already practiced today — next round prioritizes fresh unseen questions.` : "Questions are sampled without duplicates inside every 20-question round."
+					})]
+				})]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
+				className: "bg-white dark:bg-[#161B22] border border-[#E4E2DC] dark:border-[#262D38] rounded-xl p-5 lg:p-6 space-y-5",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E4E2DC] dark:border-[#262D38]",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
+						className: "text-base font-bold text-slate-900 dark:text-white",
+						children: [
+							"Select ",
+							domainLabel,
+							" Topics for Daily Work"
+						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+						className: "text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono-tabular",
+						children: [
+							domainState.selectedTopicIds.length,
+							" of ",
+							domainCategories.length,
+							" chapters selected ·",
+							" ",
+							selectedPoolCount.toLocaleString(),
+							" questions in random pool"
+						]
+					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center gap-2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: selectAllDomain,
+							className: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#1E3A5F] hover:bg-[#162C49] dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap",
+							children: [
+								"Select All ",
+								domainLabel,
+								" (",
+								domainCategories.length,
+								")"
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: clearDomainSelection,
+							className: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#F3F1EC] dark:bg-[#0E1117] hover:bg-[#E7E4DC] dark:hover:bg-slate-800 border border-[#D8D5CC] dark:border-[#2A3240] text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap",
+							children: "Clear"
+						})]
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "grid grid-cols-1 md:grid-cols-2 gap-4",
+					children: domainPillars.map((pillar) => {
+						const pillarCats = domainCategories.filter((c) => c.pillar === pillar);
+						const selectedInPillar = pillarCats.filter((c) => selectedSet.has(c.id)).length;
+						const allPillarSelected = pillarCats.length > 0 && selectedInPillar === pillarCats.length;
+						const somePillarSelected = selectedInPillar > 0 && selectedInPillar < pillarCats.length;
+						const pillarQuestionCount = pillarCats.reduce((sum, c) => sum + (poolByTopic[c.id]?.length || 0), 0);
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "rounded-xl border border-[#E4E2DC] dark:border-[#262D38] bg-[#FAF9F6] dark:bg-[#0E1117]/60 overflow-hidden flex flex-col",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "px-4 py-3 bg-[#F3F1EC] dark:bg-[#161B22] border-b border-[#E4E2DC] dark:border-[#262D38] flex items-center justify-between gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+									className: "flex items-center gap-2.5 cursor-pointer min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+										type: "checkbox",
+										checked: allPillarSelected,
+										ref: (el) => {
+											if (el) el.indeterminate = somePillarSelected;
+										},
+										onChange: () => togglePillar(pillar),
+										"aria-label": `Select all ${pillar}`,
+										className: "w-4 h-4 rounded border-slate-400 text-[#1E3A5F] focus:ring-[#1E3A5F] cursor-pointer shrink-0"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-sm font-bold text-slate-900 dark:text-white truncate",
+										children: pillar
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-2 shrink-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "text-[11px] font-mono-tabular text-slate-500 dark:text-slate-400",
+										children: [
+											selectedInPillar,
+											"/",
+											pillarCats.length,
+											" · ",
+											pillarQuestionCount,
+											" Qs"
+										]
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => selectOnlyPillar(pillar),
+										className: "px-2 py-0.5 rounded text-[11px] font-semibold bg-white dark:bg-[#0E1117] border border-[#D8D5CC] dark:border-[#2A3240] text-[#1E3A5F] dark:text-blue-400 hover:bg-[#EAE7DF] dark:hover:bg-slate-800 transition-colors",
+										title: `Practice only full ${pillar}`,
+										children: "Only"
+									})]
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "divide-y divide-[#E4E2DC] dark:divide-[#262D38]",
+								children: pillarCats.map((cat) => {
+									const checked = selectedSet.has(cat.id);
+									const qCount = poolByTopic[cat.id]?.length || 0;
+									return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: `px-4 py-2.5 flex items-center justify-between gap-3 transition-colors ${checked ? "bg-white dark:bg-[#161B22]" : "hover:bg-white/70 dark:hover:bg-[#161B22]/50"}`,
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+											className: "flex items-center gap-2.5 cursor-pointer flex-1 min-w-0",
+											children: [
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+													type: "checkbox",
+													checked,
+													onChange: () => toggleSingleTopic(cat.id),
+													className: "w-4 h-4 rounded border-slate-400 text-[#1E3A5F] focus:ring-[#1E3A5F] cursor-pointer shrink-0"
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: `text-xs truncate ${checked ? "font-semibold text-slate-900 dark:text-white" : "text-slate-700 dark:text-slate-300"}`,
+													children: cat.name
+												}),
+												checked && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" })
+											]
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center gap-2 shrink-0",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "text-[11px] font-mono-tabular text-slate-500 dark:text-slate-400",
+												children: [qCount, " Qs"]
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+												type: "button",
+												onClick: () => selectOnlyTopic(cat.id),
+												className: "px-2 py-0.5 rounded text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-[#1E3A5F] dark:hover:text-blue-400 hover:bg-[#F3F1EC] dark:hover:bg-slate-800 transition-colors",
+												"aria-label": `Select only ${cat.name}`,
+												children: "Only"
+											})]
+										})]
+									}, cat.id);
+								})
+							})]
+						}, pillar);
+					})
+				})]
+			})
+		]
+	});
+};
 // src/components/FileOpenAndGuideModal.tsx
 var FileOpenAndGuideModal = ({ isOpen, onClose, onImportTests }) => {
 	const [selectedMonthId, setSelectedMonthId] = (0, import_react.useState)("2026-03");
@@ -46219,6 +47404,8 @@ function App() {
 	const [notes, setNotes] = (0, import_react.useState)(() => loadStudyNotes());
 	const [attempts, setAttempts] = (0, import_react.useState)(() => loadAttempts());
 	const [bookmarks, setBookmarks] = (0, import_react.useState)(() => loadBookmarks());
+	const [dailyWorkStore, setDailyWorkStore] = (0, import_react.useState)(() => loadDailyWorkStore());
+	const [activeDailyDomain, setActiveDailyDomain] = (0, import_react.useState)("quant");
 	const [launchModalTarget, setLaunchModalTarget] = (0, import_react.useState)(null);
 	const [activeSession, setActiveSession] = (0, import_react.useState)(null);
 	const [inspectingAttempt, setInspectingAttempt] = (0, import_react.useState)(null);
@@ -46360,6 +47547,61 @@ function App() {
 		attemptsByTestId,
 		attempts
 	]);
+	const dailyPoolByTopic = (0, import_react.useMemo)(() => buildDailyPoolByTopic(testsByMonth), [testsByMonth]);
+	const handleUpdateDailySelectedTopics = (domain, topicIds) => {
+		setDailyWorkStore((prev) => {
+			const next = {
+				...prev,
+				[domain]: {
+					...prev[domain],
+					selectedTopicIds: topicIds
+				}
+			};
+			saveDailyWorkStore(next);
+			return next;
+		});
+	};
+	const handleStartDailyRound = (domain, mode) => {
+		const selectedIds = dailyWorkStore[domain].selectedTopicIds;
+		if (selectedIds.length === 0) return;
+		const pool = [];
+		for (const id of selectedIds) {
+			const list = dailyPoolByTopic[id];
+			if (list) pool.push(...list);
+		}
+		if (pool.length === 0) return;
+		const dateKey = getLocalDateKey();
+		const todayRecord = dailyWorkStore[domain].days[dateKey];
+		const roundNumber = (todayRecord?.rounds.length || 0) + 1;
+		const picked = sampleRandomDailyQuestions(pool, 20, todayRecord?.seenQuestionIds || []);
+		if (picked.length === 0) return;
+		const scopeLabel = summarizeDailyScopeLabel(domain, selectedIds);
+		const topicLabels = selectedIds.map((id) => getTopicCategoryById(id)?.name || id).filter(Boolean);
+		const domainTitle = domain === "quant" ? "Quant Daily Work" : "Verbal Daily Work";
+		setInspectingAttempt(null);
+		setActiveDailyDomain(domain);
+		setActiveTab("daily");
+		setActiveSession({
+			title: `${domainTitle} · Round ${roundNumber}`,
+			subtitle: `${scopeLabel} · Target ≥ 90%`,
+			monthId: "daily-work",
+			monthLabel: `${domainTitle} · ${dateKey}`,
+			testId: `daily-work::${domain}::${dateKey}::r${roundNumber}`,
+			testTitle: `${domainTitle} · Round ${roundNumber} (${scopeLabel})`,
+			mode,
+			timeLimitMinutes: mode === "timed" ? Math.max(10, Math.round(picked.length * (domain === "quant" ? 1.75 : 1.5))) : 0,
+			sectionFilter: domain,
+			questions: picked,
+			instantFeedbackAllowed: mode === "untimed",
+			dailyWorkMeta: {
+				domain,
+				dateKey,
+				roundNumber,
+				topicIds: selectedIds,
+				topicLabels
+			}
+		});
+	};
 	const handleToggleBookmark = (questionId) => {
 		setBookmarks(toggleBookmarkQuestion(questionId));
 	};
@@ -46384,10 +47626,31 @@ function App() {
 			totalTimeMs: metrics.totalTimeMs,
 			answers,
 			timeSpentByQuestion,
-			questionsSnapshot: activeSession.questions
+			questionsSnapshot: activeSession.questions,
+			dailyWorkMeta: activeSession.dailyWorkMeta
 		};
 		const updatedAttempts = saveAttempt(newAttempt);
 		setAttempts(updatedAttempts);
+		if (activeSession.dailyWorkMeta) {
+			const meta = activeSession.dailyWorkMeta;
+			setDailyWorkStore((prev) => {
+				const nextStore = recordDailyWorkRound(prev, {
+					domain: meta.domain,
+					dateKey: meta.dateKey,
+					attemptId: newAttempt.id,
+					roundNumber: meta.roundNumber,
+					correctCount: metrics.correctCount,
+					totalQuestions: metrics.gradableQuestions || metrics.totalQuestions,
+					accuracyPercent: metrics.accuracyPercent,
+					completedAt: newAttempt.completedAt || (/* @__PURE__ */ new Date()).toISOString(),
+					topicLabels: meta.topicLabels,
+					mode: activeSession.mode,
+					questionIds: activeSession.questions.map((q) => q._id)
+				});
+				saveDailyWorkStore(nextStore);
+				return nextStore;
+			});
+		}
 		let latestErrorLog = errorLog;
 		for (const q of activeSession.questions) {
 			const qAns = answers[q._id];
@@ -46480,6 +47743,15 @@ function App() {
 								className: `hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 pb-0.5 ${activeTab === "drill" && !inspectingAttempt ? "text-[#1E3A5F] dark:text-white underline underline-offset-8 decoration-2 decoration-[#1E3A5F] dark:decoration-blue-500 font-semibold" : ""}`,
 								children: "Topic Bank"
 							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => {
+									setInspectingAttempt(null);
+									setActiveTab("daily");
+								},
+								className: `hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 pb-0.5 ${activeTab === "daily" && !inspectingAttempt ? "text-[#1E3A5F] dark:text-white underline underline-offset-8 decoration-2 decoration-[#1E3A5F] dark:decoration-blue-500 font-semibold" : ""}`,
+								children: "Daily Work"
+							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								onClick: () => {
@@ -46539,6 +47811,12 @@ function App() {
 				errorLog,
 				notes,
 				onBackToDashboard: () => setInspectingAttempt(null),
+				onStartNextDailyRound: (domain, mode) => handleStartDailyRound(domain, mode),
+				onOpenDailyWork: (domain) => {
+					setInspectingAttempt(null);
+					setActiveDailyDomain(domain);
+					setActiveTab("daily");
+				},
 				onRetryQuestions: (qs, mode, title) => {
 					setInspectingAttempt(null);
 					setActiveSession({
@@ -46576,6 +47854,15 @@ function App() {
 						reflectionNote
 					}));
 				}
+			}) : activeTab === "daily" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(DailyWorkView, {
+				dailyWorkStore,
+				activeDomain: activeDailyDomain,
+				onChangeDomain: setActiveDailyDomain,
+				poolByTopic: dailyPoolByTopic,
+				attempts,
+				onUpdateSelectedTopics: handleUpdateDailySelectedTopics,
+				onStartDailyRound: handleStartDailyRound,
+				onInspectAttempt: (att) => setInspectingAttempt(att)
 			}) : activeTab === "errors" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ErrorLogView, {
 				errorLog,
 				onUpdateEntry: (params) => setErrorLog(upsertErrorLogEntry(params)),
@@ -46648,6 +47935,7 @@ function App() {
 					setNotes(restored.notes);
 					setAttempts(restored.attempts);
 					setBookmarks(restored.bookmarks);
+					setDailyWorkStore(restored.dailyWork);
 				},
 				onImportCustomMonthFile: (mId, importedTests) => {
 					const mConfig = MONTH_CONFIGS.find((m) => m.id === mId);
@@ -46695,6 +47983,7 @@ function App() {
 					setNotes(restored.notes);
 					setAttempts(restored.attempts);
 					setBookmarks(restored.bookmarks);
+					setDailyWorkStore(restored.dailyWork);
 				},
 				onImportCustomMonthFile: (mId, importedTests) => {
 					const mConfig = MONTH_CONFIGS.find((m) => m.id === mId);
@@ -47257,6 +48546,7 @@ function App() {
     --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
       "Courier New", monospace;
+    --color-amber-50: oklch(98.7% .022 95.277);
     --color-amber-200: oklch(92.4% .12 95.746);
     --color-amber-300: oklch(87.9% .169 91.605);
     --color-amber-400: oklch(82.8% .189 84.429);
@@ -47335,6 +48625,8 @@ function App() {
     --text-base--line-height: calc(1.5 / 1);
     --text-lg: 1.125rem;
     --text-lg--line-height: calc(1.75 / 1.125);
+    --text-xl: 1.25rem;
+    --text-xl--line-height: calc(1.75 / 1.25);
     --text-2xl: 1.5rem;
     --text-2xl--line-height: calc(2 / 1.5);
     --text-3xl: 1.875rem;
@@ -47822,6 +49114,10 @@ function App() {
     margin-bottom: calc(var(--spacing) * 4);
   }
 
+  .ml-1 {
+    margin-left: var(--spacing);
+  }
+
   .line-clamp-2 {
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
@@ -47945,6 +49241,10 @@ function App() {
     height: calc(var(--spacing) * 120);
   }
 
+  .h-\[15px\] {
+    height: 15px;
+  }
+
   .h-\[22px\] {
     height: 22px;
   }
@@ -47955,6 +49255,10 @@ function App() {
 
   .h-full {
     height: 100%;
+  }
+
+  .max-h-56 {
+    max-height: calc(var(--spacing) * 56);
   }
 
   .max-h-\[85vh\] {
@@ -48027,6 +49331,10 @@ function App() {
 
   .w-72 {
     width: calc(var(--spacing) * 72);
+  }
+
+  .w-\[15px\] {
+    width: 15px;
   }
 
   .w-full {
@@ -48105,6 +49413,10 @@ function App() {
     min-width: 280px;
   }
 
+  .min-w-max {
+    min-width: max-content;
+  }
+
   .flex-1 {
     flex: 1;
   }
@@ -48141,6 +49453,14 @@ function App() {
 
   .animate-pulse {
     animation: var(--animate-pulse);
+  }
+
+  .cursor-default {
+    cursor: default;
+  }
+
+  .cursor-not-allowed {
+    cursor: not-allowed;
   }
 
   .cursor-pointer {
@@ -48366,6 +49686,10 @@ function App() {
     border-color: var(--color-slate-200);
   }
 
+  .self-start {
+    align-self: flex-start;
+  }
+
   .truncate {
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -48390,6 +49714,14 @@ function App() {
 
   .rounded {
     border-radius: .25rem;
+  }
+
+  .rounded-\[2px\] {
+    border-radius: 2px;
+  }
+
+  .rounded-\[3px\] {
+    border-radius: 3px;
   }
 
   .rounded-full {
@@ -48476,6 +49808,16 @@ function App() {
     border-color: var(--color-amber-500);
   }
 
+  .border-amber-500\/45 {
+    border-color: #f99c0073;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .border-amber-500\/45 {
+      border-color: color-mix(in oklab, var(--color-amber-500) 45%, transparent);
+    }
+  }
+
   .border-amber-800 {
     border-color: var(--color-amber-800);
   }
@@ -48515,6 +49857,16 @@ function App() {
   @supports (color: color-mix(in lab, red, red)) {
     .border-emerald-500\/30 {
       border-color: color-mix(in oklab, var(--color-emerald-500) 30%, transparent);
+    }
+  }
+
+  .border-emerald-500\/40 {
+    border-color: #00bb7f66;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .border-emerald-500\/40 {
+      border-color: color-mix(in oklab, var(--color-emerald-500) 40%, transparent);
     }
   }
 
@@ -48720,6 +50072,10 @@ function App() {
     border-color: var(--color-slate-300);
   }
 
+  .border-slate-400 {
+    border-color: var(--color-slate-400);
+  }
+
   .border-slate-700 {
     border-color: var(--color-slate-700);
   }
@@ -48780,6 +50136,10 @@ function App() {
     background-color: #e4e2dc;
   }
 
+  .bg-\[\#E9E6DE\] {
+    background-color: #e9e6de;
+  }
+
   .bg-\[\#EAE7DF\] {
     background-color: #eae7df;
   }
@@ -48798,6 +50158,24 @@ function App() {
 
   .bg-\[\#FAF9F6\] {
     background-color: #faf9f6;
+  }
+
+  .bg-amber-50 {
+    background-color: var(--color-amber-50);
+  }
+
+  .bg-amber-50\/90 {
+    background-color: #fffbebe6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-amber-50\/90 {
+      background-color: color-mix(in oklab, var(--color-amber-50) 90%, transparent);
+    }
+  }
+
+  .bg-amber-300 {
+    background-color: var(--color-amber-300);
   }
 
   .bg-amber-400 {
@@ -48908,6 +50286,10 @@ function App() {
     }
   }
 
+  .bg-emerald-400 {
+    background-color: var(--color-emerald-400);
+  }
+
   .bg-emerald-600 {
     background-color: var(--color-emerald-600);
   }
@@ -48924,6 +50306,10 @@ function App() {
 
   .bg-emerald-700 {
     background-color: var(--color-emerald-700);
+  }
+
+  .bg-emerald-800 {
+    background-color: var(--color-emerald-800);
   }
 
   .bg-rose-50 {
@@ -49082,6 +50468,10 @@ function App() {
     background-color: var(--color-slate-200);
   }
 
+  .bg-slate-300 {
+    background-color: var(--color-slate-300);
+  }
+
   .bg-slate-700 {
     background-color: var(--color-slate-700);
   }
@@ -49156,6 +50546,10 @@ function App() {
     .bg-slate-950\/80 {
       background-color: color-mix(in oklab, var(--color-slate-950) 80%, transparent);
     }
+  }
+
+  .bg-transparent {
+    background-color: #0000;
   }
 
   .bg-white {
@@ -49364,6 +50758,10 @@ function App() {
     padding-top: calc(var(--spacing) * 5);
   }
 
+  .pr-1 {
+    padding-right: var(--spacing);
+  }
+
   .pr-3 {
     padding-right: calc(var(--spacing) * 3);
   }
@@ -49374,6 +50772,10 @@ function App() {
 
   .pb-0\.5 {
     padding-bottom: calc(var(--spacing) * .5);
+  }
+
+  .pb-1 {
+    padding-bottom: var(--spacing);
   }
 
   .pb-2 {
@@ -49449,9 +50851,18 @@ function App() {
     line-height: var(--tw-leading, var(--text-sm--line-height));
   }
 
+  .text-xl {
+    font-size: var(--text-xl);
+    line-height: var(--tw-leading, var(--text-xl--line-height));
+  }
+
   .text-xs {
     font-size: var(--text-xs);
     line-height: var(--tw-leading, var(--text-xs--line-height));
+  }
+
+  .text-\[10px\] {
+    font-size: 10px;
   }
 
   .text-\[11px\] {
@@ -49490,6 +50901,11 @@ function App() {
   .leading-\[1\.85\] {
     --tw-leading: 1.85;
     line-height: 1.85;
+  }
+
+  .leading-\[15px\] {
+    --tw-leading: 15px;
+    line-height: 15px;
   }
 
   .leading-relaxed {
@@ -49582,6 +50998,10 @@ function App() {
 
   .text-amber-700 {
     color: var(--color-amber-700);
+  }
+
+  .text-amber-950 {
+    color: var(--color-amber-950);
   }
 
   .text-emerald-200 {
@@ -49841,6 +51261,10 @@ function App() {
     --tw-ring-color: var(--color-sky-600);
   }
 
+  .ring-slate-700 {
+    --tw-ring-color: var(--color-slate-700);
+  }
+
   .ring-slate-900 {
     --tw-ring-color: var(--color-slate-900);
   }
@@ -49853,6 +51277,10 @@ function App() {
   .ring-offset-2 {
     --tw-ring-offset-width: 2px;
     --tw-ring-offset-shadow: var(--tw-ring-inset, ) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);
+  }
+
+  .ring-offset-white {
+    --tw-ring-offset-color: var(--color-white);
   }
 
   .outline {
@@ -49926,6 +51354,13 @@ function App() {
       scale: var(--tw-scale-x) var(--tw-scale-y);
     }
 
+    .hover\:scale-110:hover {
+      --tw-scale-x: 110%;
+      --tw-scale-y: 110%;
+      --tw-scale-z: 110%;
+      scale: var(--tw-scale-x) var(--tw-scale-y);
+    }
+
     .hover\:border-\[\#1E3A5F\]\/45:hover {
       border-color: oklab(34.6182% -.0177443 -.0713795 / .45);
     }
@@ -49948,6 +51383,10 @@ function App() {
 
     .hover\:bg-\[\#E7E4DC\]:hover {
       background-color: #e7e4dc;
+    }
+
+    .hover\:bg-\[\#EAE7DF\]:hover {
+      background-color: #eae7df;
     }
 
     .hover\:bg-\[\#ECE9E0\]:hover {
@@ -49995,6 +51434,16 @@ function App() {
     @supports (color: color-mix(in lab, red, red)) {
       .hover\:bg-emerald-100\/50:hover {
         background-color: color-mix(in oklab, var(--color-emerald-100) 50%, transparent);
+      }
+    }
+
+    .hover\:bg-emerald-100\/60:hover {
+      background-color: #d0fae599;
+    }
+
+    @supports (color: color-mix(in lab, red, red)) {
+      .hover\:bg-emerald-100\/60:hover {
+        background-color: color-mix(in oklab, var(--color-emerald-100) 60%, transparent);
       }
     }
 
@@ -50085,6 +51534,16 @@ function App() {
     @supports (color: color-mix(in lab, red, red)) {
       .hover\:bg-white\/15:hover {
         background-color: color-mix(in oklab, var(--color-white) 15%, transparent);
+      }
+    }
+
+    .hover\:bg-white\/70:hover {
+      background-color: #ffffffb3;
+    }
+
+    @supports (color: color-mix(in lab, red, red)) {
+      .hover\:bg-white\/70:hover {
+        background-color: color-mix(in oklab, var(--color-white) 70%, transparent);
       }
     }
 
@@ -50193,6 +51652,14 @@ function App() {
       grid-template-columns: repeat(10, minmax(0, 1fr));
     }
 
+    .sm\:flex-row {
+      flex-direction: row;
+    }
+
+    .sm\:items-center {
+      align-items: center;
+    }
+
     .sm\:border-r {
       border-right-style: var(--tw-border-style);
       border-right-width: 1px;
@@ -50248,6 +51715,22 @@ function App() {
 
     .md\:grid-cols-12 {
       grid-template-columns: repeat(12, minmax(0, 1fr));
+    }
+
+    .md\:flex-row {
+      flex-direction: row;
+    }
+
+    .md\:items-center {
+      align-items: center;
+    }
+
+    .md\:items-end {
+      align-items: flex-end;
+    }
+
+    .md\:self-auto {
+      align-self: auto;
     }
   }
 
@@ -50460,8 +51943,32 @@ function App() {
     background-color: #1c222b;
   }
 
+  .dark\:bg-\[\#1E2530\]:where(.dark, .dark *) {
+    background-color: #1e2530;
+  }
+
   .dark\:bg-\[\#161B22\]:where(.dark, .dark *) {
     background-color: #161b22;
+  }
+
+  .dark\:bg-amber-700\/80:where(.dark, .dark *) {
+    background-color: #b75000cc;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .dark\:bg-amber-700\/80:where(.dark, .dark *) {
+      background-color: color-mix(in oklab, var(--color-amber-700) 80%, transparent);
+    }
+  }
+
+  .dark\:bg-amber-950\/25:where(.dark, .dark *) {
+    background-color: #46190140;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .dark\:bg-amber-950\/25:where(.dark, .dark *) {
+      background-color: color-mix(in oklab, var(--color-amber-950) 25%, transparent);
+    }
   }
 
   .dark\:bg-blue-600:where(.dark, .dark *) {
@@ -50498,12 +52005,20 @@ function App() {
     }
   }
 
+  .dark\:bg-emerald-400:where(.dark, .dark *) {
+    background-color: var(--color-emerald-400);
+  }
+
   .dark\:bg-emerald-500:where(.dark, .dark *) {
     background-color: var(--color-emerald-500);
   }
 
   .dark\:bg-emerald-600:where(.dark, .dark *) {
     background-color: var(--color-emerald-600);
+  }
+
+  .dark\:bg-emerald-700:where(.dark, .dark *) {
+    background-color: var(--color-emerald-700);
   }
 
   .dark\:bg-emerald-900\/80:where(.dark, .dark *) {
@@ -50690,6 +52205,10 @@ function App() {
     color: #ecf0f5;
   }
 
+  .dark\:text-amber-200:where(.dark, .dark *) {
+    color: var(--color-amber-200);
+  }
+
   .dark\:text-amber-400:where(.dark, .dark *) {
     color: var(--color-amber-400);
   }
@@ -50782,8 +52301,16 @@ function App() {
     }
   }
 
+  .dark\:ring-slate-200:where(.dark, .dark *) {
+    --tw-ring-color: var(--color-slate-200);
+  }
+
   .dark\:ring-offset-\[\#0E1117\]:where(.dark, .dark *) {
     --tw-ring-offset-color: #0e1117;
+  }
+
+  .dark\:ring-offset-\[\#161B22\]:where(.dark, .dark *) {
+    --tw-ring-offset-color: #161b22;
   }
 
   @media (hover: hover) {
@@ -50813,6 +52340,10 @@ function App() {
 
     .dark\:hover\:bg-\[\#1C222B\]\/60:where(.dark, .dark *):hover {
       background-color: oklab(25.0073% -.00388819 -.0188735 / .6);
+    }
+
+    .dark\:hover\:bg-\[\#161B22\]\/50:where(.dark, .dark *):hover {
+      background-color: oklab(22.0223% -.0035809 -.0152867 / .5);
     }
 
     .dark\:hover\:bg-blue-500:where(.dark, .dark *):hover {
@@ -50846,6 +52377,16 @@ function App() {
     @supports (color: color-mix(in lab, red, red)) {
       .dark\:hover\:bg-emerald-900\/60:where(.dark, .dark *):hover {
         background-color: color-mix(in oklab, var(--color-emerald-900) 60%, transparent);
+      }
+    }
+
+    .dark\:hover\:bg-emerald-950\/40:where(.dark, .dark *):hover {
+      background-color: #002c2266;
+    }
+
+    @supports (color: color-mix(in lab, red, red)) {
+      .dark\:hover\:bg-emerald-950\/40:where(.dark, .dark *):hover {
+        background-color: color-mix(in oklab, var(--color-emerald-950) 40%, transparent);
       }
     }
 
@@ -52128,11 +53669,11 @@ body {
   background-color: #fff;
   border: 1px solid #e4e2dc;
   border-radius: .5rem;
-  max-width: 100%;
   margin: .85rem auto;
   padding: .5rem;
   transition: transform .15s cubic-bezier(.16, 1, .3, 1);
   display: block;
+  max-width: 100% !important;
   height: auto !important;
 }
 
@@ -52180,6 +53721,13 @@ body {
   display: inline;
 }
 
+.gre-option-content .katex-display {
+  text-align: left;
+  vertical-align: middle;
+  margin: 0;
+  display: inline-block;
+}
+
 .gre-option-content img {
   vertical-align: middle;
   cursor: zoom-in;
@@ -52190,6 +53738,7 @@ body {
   max-height: 160px;
   padding: .25rem;
   display: inline-block;
+  max-width: 100% !important;
 }
 
 .katex {

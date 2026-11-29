@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -7,11 +9,13 @@ import {
   getCorrectAnswerParts,
   getNumericAffixes,
   getRecommendedMinutesForScope,
+  MONTH_CONFIGS,
   renderMathAndCleanHtml,
+  stripHtmlToText,
 } from './greLogic';
-import { GREQuestion } from '../types/gre';
+import { GREQuestion, GRETest } from '../types/gre';
 
-test('renderMathAndCleanHtml protects currency prose and renders LaTeX math', () => {
+test('renderMathAndCleanHtml protects currency prose and renders all LaTeX delimiters cleanly', () => {
   const currency1 = renderMathAndCleanHtml(
     '<p>If the price is $2.50, which of the following could be the value of $x$?</p>'
   );
@@ -23,6 +27,29 @@ test('renderMathAndCleanHtml protects currency prose and renders LaTeX math', ()
   );
   assert.ok(currency2.includes('&#36;175,000 and the average price'), 'Should preserve $175,000 prose');
 
+  // Escaped dollar inside math (previously produced 181 red katex-error spans!)
+  const mathDollar = renderMathAndCleanHtml(
+    '<p>Wholesale price of <span>$\\$15.00$</span> and retail <span>$\\$21.60$</span>.</p>'
+  );
+  assert.equal(mathDollar.includes('katex-error'), false, 'Must not emit KaTeX parse errors for $\\$15.00$');
+  assert.ok(mathDollar.includes('katex'), 'Should render $\\$15.00$ via KaTeX');
+
+  // \(...\) and \[...\] delimiters
+  const parenMath = renderMathAndCleanHtml(
+    '<p>If \\(y = 1 - \\dfrac{1}{x}\\), find \\[ \\sqrt{x^2} = 9 \\]</p>'
+  );
+  assert.equal(parenMath.includes('\\('), false, 'Must render \\(...\\) inline math');
+  assert.equal(parenMath.includes('\\['), false, 'Must render \\[...\\] display math');
+  assert.equal(parenMath.includes('katex-error'), false);
+
+  // OCR apostrophe spacing + dark-mode inline color stripping
+  const ocrClean = renderMathAndCleanHtml(
+    '<p><span style="color: rgb(51, 51, 51)">the country\' s media and parent’ s visual field</span></p>'
+  );
+  assert.ok(ocrClean.includes("country's media"), 'Should fix broken apostrophe spacing');
+  assert.ok(ocrClean.includes('parent’s visual field'), 'Should fix curly apostrophe spacing');
+  assert.equal(ocrClean.includes('rgb(51, 51, 51)'), false, 'Should strip dark-mode-breaking inline colors');
+
   const mathInequality = renderMathAndCleanHtml('<p>Given $0 &lt; x &lt; 1$ and $\\frac{rs}{50}$.</p>');
   assert.ok(mathInequality.includes('katex'), 'Should render math inequality and fraction with KaTeX');
 
@@ -31,6 +58,60 @@ test('renderMathAndCleanHtml protects currency prose and renders LaTeX math', ()
     imgFix.includes('https://api.grequantschool.com/uploads/test.png'),
     'Should normalize double-slash upload URLs'
   );
+
+  // Plain-text preview cleans LaTeX commands & apostrophe spacing
+  assert.equal(
+    stripHtmlToText('<p>If \\(y = 1 - \\dfrac{1}{x}\\) for the country\' s data</p>'),
+    "If y = 1 - 1/x for the country's data"
+  );
+});
+
+test('all 4,291 GRE questions across all 8 JSON banks render with ZERO KaTeX errors and ZERO raw LaTeX delimiters', () => {
+  let katexErrors = 0;
+  let rawBackslashDelims = 0;
+  let brokenApostrophes = 0;
+  let totalChecked = 0;
+
+  for (const m of MONTH_CONFIGS) {
+    const filePath = path.resolve(process.cwd(), 'public/data', `${m.id}.json`);
+    const tests = JSON.parse(fs.readFileSync(filePath, 'utf8')) as GRETest[];
+    for (const t of tests) {
+      for (const q of t.questions || []) {
+        const fields: Array<string | null | undefined> = [
+          q.content,
+          q.bottomcontent,
+          q.contentnote,
+          q.optiontopcontent,
+          q.optionbottomcontent,
+          q.optionnote,
+          q.textsymbol,
+          q.diPrefix,
+          q.diSuffix,
+          ...(q.options || []).map((o) => o.content),
+          ...(q.blanks || []).flatMap((b) => [
+            b.quantityA,
+            b.quantityB,
+            b.optioncontent,
+            b.optioncontent2,
+            ...(b.options || []).map((o) => o.content),
+          ]),
+        ];
+        for (const raw of fields) {
+          if (!raw) continue;
+          totalChecked++;
+          const out = renderMathAndCleanHtml(raw);
+          if (out.includes('katex-error')) katexErrors++;
+          if (/\\\(|\\\)|\\\[|\\\]/.test(out)) rawBackslashDelims++;
+          if (/[a-zA-Z]{2,}[’']\s+(?:s|t|re|ve|ll|d|m)\b/.test(out)) brokenApostrophes++;
+        }
+      }
+    }
+  }
+
+  assert.ok(totalChecked > 25000, 'Expected to audit >25,000 text fields');
+  assert.equal(katexErrors, 0, 'Zero KaTeX parse errors allowed across entire 8-month bank');
+  assert.equal(rawBackslashDelims, 0, 'Zero raw \\(...\\) or \\[...\\] delimiters allowed');
+  assert.equal(brokenApostrophes, 0, 'Zero broken apostrophe spacing artifacts allowed');
 });
 
 test('getNumericAffixes maps textalign false to prefix and true to suffix', () => {

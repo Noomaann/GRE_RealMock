@@ -87,82 +87,147 @@ function decodeMathEntities(mathText: string): string {
     .replace(/&quot;/g, '"');
 }
 
+function renderKatexSafe(expr: string, displayMode: boolean, fallback: string): string {
+  const cleanedExpr = decodeMathEntities(expr).trim();
+  if (!cleanedExpr) return fallback;
+  try {
+    return katex.renderToString(cleanedExpr, {
+      displayMode,
+      throwOnError: false,
+      strict: false,
+    });
+  } catch {
+    return fallback;
+  }
+}
+
 /**
- * Cleans GRE HTML content, fixes double-slash image URLs, preserves currency
- * signs ($300, $2.50, $175,000, \$2.99), removes empty paragraph spacers,
- * and renders LaTeX ($...$ and $$...$$) into crisp KaTeX HTML.
+ * Cleans GRE HTML content, fixes double-slash image URLs, removes zero-width
+ * artifacts and dark-mode-breaking inline styles, repairs OCR apostrophe spacing,
+ * preserves currency signs ($300, $2.50, $175,000, $\$15.00$, \$2.99), and
+ * renders all LaTeX delimiters ($$...$$, \[...\], \(...\), $...$) cleanly via KaTeX.
  */
 export function renderMathAndCleanHtml(rawHtml: string | null | undefined): string {
   if (!rawHtml) return '';
 
   let html = rawHtml;
 
-  // 1. Fix double slashes in image uploads
+  // 1. Strip stray zero-width spaces / BOM characters
+  html = html.replace(/[\u200B-\u200D\uFEFF]/g, '');
+
+  // 2. Fix double slashes in image uploads
   html = html.replace(
     /https:\/\/api\.grequantschool\.com\/\/uploads\//g,
     'https://api.grequantschool.com/uploads/'
   );
 
-  // 2. Remove empty <p></p> tags that create excessive blank gaps
+  // 3. Remove empty <p></p> tags that create excessive blank gaps
   html = html.replace(/<p[^>]*>\s*<\/p>/gi, '');
 
-  // 3. Protect escaped currency dollar signs (\$2.99 -> &#36;2.99)
+  // 4. Strip hardcoded dark-text inline color styles and gray mark backgrounds so light/dark themes stay legible
+  html = html.replace(/\sstyle="color:\s*rgb\([^)]*\);?"/gi, '');
+  html = html.replace(
+    /\sstyle="background-color:\s*#d1d5db;\s*color:\s*inherit;?"/gi,
+    ''
+  );
+
+  // 5. Repair OCR apostrophe spacing artifacts (e.g. "country' s", "parent’ s", "women' s")
+  // Only targets 2+ letter English words so single-letter math derivatives like f' are untouched.
+  html = html.replace(/([a-zA-Z]{2,})([’'])\s+(s|t|re|ve|ll|d|m)\b/g, '$1$2$3');
+
+  // Protect rendered KaTeX blocks with placeholders so later passes never touch MathML/HTML output
+  const katexTokens: string[] = [];
+  const stashKatex = (rendered: string): string => {
+    const idx = katexTokens.length;
+    katexTokens.push(rendered);
+    return `@@KATEX_TOKEN_${idx}@@`;
+  };
+
+  // 6. Render $$...$$ display math first (allowing escaped \$ inside math)
+  html = html.replace(/(?<!\\)\$\$((?:\\\$|[\s\S])*?)(?<!\\)\$\$/g, (match, expr) => {
+    if (!decodeMathEntities(expr).trim()) return '';
+    return stashKatex(renderKatexSafe(expr, true, match));
+  });
+
+  // 7. Render \[...\] display math
+  html = html.replace(/\\\[([\s\S]*?)\\\]/g, (match, expr) => {
+    if (!decodeMathEntities(expr).trim()) return '';
+    return stashKatex(renderKatexSafe(expr, true, match));
+  });
+
+  // 8. Render \(...\) inline math
+  html = html.replace(/\\\(([\s\S]*?)\\\)/g, (match, expr) => {
+    if (!decodeMathEntities(expr).trim()) return '';
+    return stashKatex(renderKatexSafe(expr, false, match));
+  });
+
+  // 9. Protect unescaped currency amounts followed by English prose or sentence end
+  // (e.g. "$2.50, which...", "$175,000 and...", "$1,200. The...") so they never steal the
+  // opening "$" of a real inline LaTeX expression like "$x$" later in the same paragraph.
+  html = html.replace(
+    /(?<!\\)\$(\d[\d,.]*(?:[,;:]?\s+[a-zA-Z]{2,}|\.\s+))/g,
+    '&#36;$1'
+  );
+
+  // 10. Render $...$ inline math (allowing escaped \$ inside math like $\$15.00$, without crossing HTML tags)
+  html = html.replace(/(?<!\\)\$((?:\\\$|[^$<>])+?)(?<!\\)\$/g, (match, expr) => {
+    if (!decodeMathEntities(expr).trim()) return match;
+    return stashKatex(renderKatexSafe(expr, false, match));
+  });
+
+  // 11. Convert any remaining outside-math escaped currency signs (\$2.99 -> &#36;2.99)
   html = html.replace(/\\\$/g, '&#36;');
 
-  // 4. Render $$...$$ display math first
-  html = html.replace(/\$\$([\s\S]*?)\$\$/g, (_match, expr) => {
-    const cleanedExpr = decodeMathEntities(expr).trim();
-    if (!cleanedExpr) return '';
-    try {
-      return katex.renderToString(cleanedExpr, {
-        displayMode: true,
-        throwOnError: false,
-        strict: false,
-      });
-    } catch {
-      return `$$${cleanedExpr}$$`;
-    }
-  });
-
-  // 4b. Protect unescaped currency amounts followed by English prose (e.g. "$2.50, which...", "$175,000 and...", "$20 to $30")
-  // so they never steal the opening "$" of a real inline LaTeX expression like "$x$" later in the same sentence.
-  html = html.replace(/\$(\d[\d,.]*(?:[,;:]?\s+[a-zA-Z]{2,}))/g, '&#36;$1');
-
-  // 5. Render $...$ inline math without crossing HTML tags
-  html = html.replace(/\$([^$<>]+)\$/g, (match, expr) => {
-    const cleanedExpr = decodeMathEntities(expr).trim();
-    if (!cleanedExpr) return match;
-    try {
-      return katex.renderToString(cleanedExpr, {
-        displayMode: false,
-        throwOnError: false,
-        strict: false,
-      });
-    } catch {
-      return match;
-    }
-  });
+  // 12. Restore rendered KaTeX tokens
+  html = html.replace(/@@KATEX_TOKEN_(\d+)@@/g, (_m, idxStr) => katexTokens[Number(idxStr)] || '');
 
   return html.trim();
 }
 
 /**
- * Strips HTML tags for plain-text previews, search indexing, and option summaries.
+ * Strips HTML tags and converts common LaTeX tokens into readable plain text
+ * for previews, search indexing, Select-in-Passage sentences, and copy actions.
  */
 export function stripHtmlToText(rawHtml: string | null | undefined): string {
   if (!rawHtml) return '';
-  return rawHtml
+  let text = rawHtml
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/<[^>]+>/g, ' ')
     .replace(/\\\$/g, '$')
+    .replace(/\\\[|\\\]|\\\(|\\\)/g, '')
     .replace(/\$\$/g, '')
     .replace(/\$/g, '')
     .replace(/&nbsp;/g, ' ')
     .replace(/&gt;/g, '>')
     .replace(/&lt;/g, '<')
     .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"');
+
+  // Convert common LaTeX commands into readable Unicode for plain-text previews
+  text = text
+    .replace(/\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}/g, '$1/$2')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
+    .replace(/\\(?:text|mathrm|textbf|textit|mbox)\{([^{}]*)\}/g, '$1')
+    .replace(/\\left|\\right|\\quad|\\qquad/g, '')
+    .replace(/\\times\b/g, '×')
+    .replace(/\\cdot\b/g, '·')
+    .replace(/\\div\b/g, '÷')
+    .replace(/\\(?:le|leq)\b/g, '≤')
+    .replace(/\\(?:ge|geq)\b/g, '≥')
+    .replace(/\\(?:ne|neq)\b/g, '≠')
+    .replace(/\\pi\b/g, 'π')
+    .replace(/\\dots\b|\\ldots\b/g, '…')
+    .replace(/\\bar\{([^{}]+)\}/g, '$1̄')
+    .replace(/\\angle\b/g, '∠')
+    .replace(/\\triangle\b/g, '△')
+    .replace(/\\parallel\b/g, '∥')
+    .replace(/\\perp\b/g, '⊥')
+    .replace(/([a-zA-Z]{2,})([’'])\s+(s|t|re|ve|ll|d|m)\b/g, '$1$2$3')
     .replace(/\s+/g, ' ')
     .trim();
+
+  return text;
 }
 
 export function formatSectionLabel(section: string): string {
